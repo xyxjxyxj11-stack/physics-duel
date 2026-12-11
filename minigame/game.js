@@ -46,9 +46,12 @@ function setupPlatform() {
     const vw = window.innerWidth, vh = window.innerHeight;
     // The game is landscape-only. A phone held upright gets the canvas rotated 90° clockwise,
     // so players just turn the phone sideways (works even with orientation lock on).
-    const rotated = vh > vw;
+    const touch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const rotated = touch && vh > vw;
     W = rotated ? vh : vw; H = rotated ? vw : vh; dpr = window.devicePixelRatio || 1;
+    if (!rotated && H > W * 0.62) H = Math.max(320, Math.round(W * 0.5)); // tall desktop window: letterbox a landscape strip
     canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    if (!rotated && H < vh) canvas.style.marginTop = Math.round((vh - H) / 2) + 'px';
     if (rotated) {
       canvas.style.position = 'absolute'; canvas.style.left = vw + 'px'; canvas.style.top = '0px';
       canvas.style.transformOrigin = '0 0'; canvas.style.transform = 'rotate(90deg)';
