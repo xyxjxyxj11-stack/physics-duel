@@ -83,6 +83,15 @@ export function createAudio(isWx) {
     pop() { tone('sine', 700, 1300, 0.09, 0.3); noise(0.08, 0.25, 'bandpass', 2500); },
     spark() { noise(0.18, 0.35, 'highpass', 4000); tone('square', 1800, 600, 0.12, 0.06); },
     turn() { const t = ac.currentTime; tone('triangle', 660, 0, 0.12, 0.2, sfx, t); tone('triangle', 990, 0, 0.18, 0.2, sfx, t + 0.09); },
+    thud() { tone('sine', 85, 38, 0.22, 0.7); noise(0.18, 0.4, 'lowpass', 500, 120); },
+    clank() { tone('square', 190, 120, 0.08, 0.1); noise(0.05, 0.2, 'bandpass', 1800); },
+    whistle(dur) { // falling-shell whistle: pitch drops as it comes down
+      const t = ac.currentTime, d = Math.max(0.3, Math.min(2.5, dur || 1));
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(vary(1500), t); o.frequency.exponentialRampToValueAtTime(620, t + d);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.07, t + d * 0.35); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+      o.connect(g); g.connect(sfx); o.start(t); o.stop(t + d + 0.05);
+    },
     win() { const t = ac.currentTime; [523, 659, 784, 1046].forEach((f, i) => tone('triangle', f, 0, 0.28, 0.28, sfx, t + i * 0.11)); },
     lose() { const t = ac.currentTime; [392, 330, 262].forEach((f, i) => tone('triangle', f, 0, 0.35, 0.25, sfx, t + i * 0.16)); },
   };
@@ -123,7 +132,33 @@ export function createAudio(isWx) {
     pump();
   }
 
+  // Continuous engine while a tank drives: low sawtooth rumble + filtered track rattle.
+  let eng = null;
+  function engineNodes() {
+    const o = ac.createOscillator(), o2 = ac.createOscillator(), f = ac.createBiquadFilter(), g = ac.createGain();
+    o.type = 'sawtooth'; o.frequency.value = 46; o2.type = 'square'; o2.frequency.value = 23;
+    f.type = 'lowpass'; f.frequency.value = 420; g.gain.value = 0;
+    o.connect(f); o2.connect(f); f.connect(g); g.connect(sfx);
+    const n = ac.createBufferSource(); n.buffer = noiseBuf; n.loop = true;
+    const nf = ac.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 1100; nf.Q.value = 1.5;
+    const ng = ac.createGain(); ng.gain.value = 0;
+    n.connect(nf); nf.connect(ng); ng.connect(sfx);
+    o.start(); o2.start(); n.start();
+    return { o, o2, g, ng };
+  }
+
   const api = {
+    engine(level) {
+      if (!ac) return;
+      try {
+        if (!eng) { if (level <= 0) return; eng = engineNodes(); }
+        const t = ac.currentTime, lv = muted ? 0 : Math.max(0, Math.min(1, level));
+        eng.g.gain.setTargetAtTime(lv * 0.45, t, 0.07);
+        eng.ng.gain.setTargetAtTime(lv * 0.1, t, 0.07);
+        eng.o.frequency.setTargetAtTime(46 + 26 * lv, t, 0.12);
+        eng.o2.frequency.setTargetAtTime(23 + 13 * lv, t, 0.12);
+      } catch (e) { /* never block gameplay on audio */ }
+    },
     unlock() {
       if (!init()) return;
       try { if (ac.state === 'suspended') ac.resume(); } catch (e) { /* ignore */ }

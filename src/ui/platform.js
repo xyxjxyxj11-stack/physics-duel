@@ -3,7 +3,7 @@
 
 export function setupPlatform() {
   const isWx = typeof wx !== 'undefined' && typeof wx.createCanvas === 'function';
-  const handlers = { down: null, move: null, up: null, hide: null, show: null };
+  const handlers = { down: null, move: null, up: null, hide: null, show: null, key: null };
   let canvas, W, H, dpr;
   // safe insets: notch side in landscape, home indicator, and the WeChat capsule (top-right)
   const safe = { l: 0, r: 0, t: 0, b: 0 };
@@ -28,6 +28,7 @@ export function setupPlatform() {
     wx.onTouchStart(e => handlers.down && handlers.down(...pt(e)));
     wx.onTouchMove(e => handlers.move && handlers.move(...pt(e)));
     wx.onTouchEnd(e => handlers.up && handlers.up(...pt(e)));
+    if (wx.onTouchCancel) wx.onTouchCancel(e => handlers.up && handlers.up(...pt(e))); // e.g. a system gesture took over
     try { wx.onHide(() => handlers.hide && handlers.hide()); wx.onShow(() => handlers.show && handlers.show()); } catch (e) { /* optional */ }
     try {
       wx.showShareMenu({ withShareTicket: true });
@@ -52,9 +53,21 @@ export function setupPlatform() {
     capsule = { x: W - 95, y: 8, w: 87, h: 32 }; // simulate the WeChat capsule so layouts avoid it
     // map viewport coordinates back into game (landscape) coordinates
     const pt = (e) => (rotated ? [e.clientY, vw - e.clientX] : (() => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; })());
-    canvas.addEventListener('pointerdown', e => handlers.down && handlers.down(...pt(e)));
+    canvas.addEventListener('pointerdown', e => {
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* synthetic events */ } // keep getting move/up outside the canvas
+      if (handlers.down) handlers.down(...pt(e));
+    });
     canvas.addEventListener('pointermove', e => handlers.move && handlers.move(...pt(e)));
     canvas.addEventListener('pointerup', e => handlers.up && handlers.up(...pt(e)));
+    canvas.addEventListener('pointercancel', e => handlers.up && handlers.up(...pt(e))); // never leave a held button stuck
+    // desktop keyboard (arrows / WASD / space …); the app decides what each key does
+    const keyEv = (down) => (e) => {
+      if (!handlers.key) return;
+      if (handlers.key(e.key, down, e.repeat)) e.preventDefault();
+    };
+    window.addEventListener('keydown', keyEv(true));
+    window.addEventListener('keyup', keyEv(false));
+    window.addEventListener('blur', () => handlers.key && handlers.key('*blur*', false, false));
     document.addEventListener('visibilitychange', () => {
       const h = document.hidden ? handlers.hide : handlers.show;
       if (h) h();
@@ -80,8 +93,9 @@ export function setupPlatform() {
     },
   };
 
+  const touch = isWx || (typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
   return {
-    isWx, ctx, W, H, safe, capsule, storage, handlers,
+    isWx, touch, ctx, W, H, safe, capsule, storage, handlers,
     raf: (fn) => (typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame(fn) : setTimeout(fn, 16)),
     share(title) { if (isWx) wx.shareAppMessage({ title }); },
     vibrate(heavy) {

@@ -11,7 +11,7 @@ __m["src/ui/platform.js"] = (function () {
 
 function setupPlatform() {
   const isWx = typeof wx !== 'undefined' && typeof wx.createCanvas === 'function';
-  const handlers = { down: null, move: null, up: null, hide: null, show: null };
+  const handlers = { down: null, move: null, up: null, hide: null, show: null, key: null };
   let canvas, W, H, dpr;
   // safe insets: notch side in landscape, home indicator, and the WeChat capsule (top-right)
   const safe = { l: 0, r: 0, t: 0, b: 0 };
@@ -36,6 +36,7 @@ function setupPlatform() {
     wx.onTouchStart(e => handlers.down && handlers.down(...pt(e)));
     wx.onTouchMove(e => handlers.move && handlers.move(...pt(e)));
     wx.onTouchEnd(e => handlers.up && handlers.up(...pt(e)));
+    if (wx.onTouchCancel) wx.onTouchCancel(e => handlers.up && handlers.up(...pt(e))); // e.g. a system gesture took over
     try { wx.onHide(() => handlers.hide && handlers.hide()); wx.onShow(() => handlers.show && handlers.show()); } catch (e) { /* optional */ }
     try {
       wx.showShareMenu({ withShareTicket: true });
@@ -60,9 +61,21 @@ function setupPlatform() {
     capsule = { x: W - 95, y: 8, w: 87, h: 32 }; // simulate the WeChat capsule so layouts avoid it
     // map viewport coordinates back into game (landscape) coordinates
     const pt = (e) => (rotated ? [e.clientY, vw - e.clientX] : (() => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; })());
-    canvas.addEventListener('pointerdown', e => handlers.down && handlers.down(...pt(e)));
+    canvas.addEventListener('pointerdown', e => {
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* synthetic events */ } // keep getting move/up outside the canvas
+      if (handlers.down) handlers.down(...pt(e));
+    });
     canvas.addEventListener('pointermove', e => handlers.move && handlers.move(...pt(e)));
     canvas.addEventListener('pointerup', e => handlers.up && handlers.up(...pt(e)));
+    canvas.addEventListener('pointercancel', e => handlers.up && handlers.up(...pt(e))); // never leave a held button stuck
+    // desktop keyboard (arrows / WASD / space …); the app decides what each key does
+    const keyEv = (down) => (e) => {
+      if (!handlers.key) return;
+      if (handlers.key(e.key, down, e.repeat)) e.preventDefault();
+    };
+    window.addEventListener('keydown', keyEv(true));
+    window.addEventListener('keyup', keyEv(false));
+    window.addEventListener('blur', () => handlers.key && handlers.key('*blur*', false, false));
     document.addEventListener('visibilitychange', () => {
       const h = document.hidden ? handlers.hide : handlers.show;
       if (h) h();
@@ -88,8 +101,9 @@ function setupPlatform() {
     },
   };
 
+  const touch = isWx || (typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
   return {
-    isWx, ctx, W, H, safe, capsule, storage, handlers,
+    isWx, touch, ctx, W, H, safe, capsule, storage, handlers,
     raf: (fn) => (typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame(fn) : setTimeout(fn, 16)),
     share(title) { if (isWx) wx.shareAppMessage({ title }); },
     vibrate(heavy) {
@@ -392,9 +406,20 @@ const L = 200;          // world width (m)
 const HW = 95;          // visible world height (m)
 const DX = 0.5;         // terrain sample spacing (m)
 const N = L / DX + 1;
-const TANK_R = 2.2;     // hit radius of a tank (m)
-const MUZZLE = 1.6;     // launch height above tank base (m)
+const TANK_R = 2.6;     // hit radius of a tank (m), centred TANK_CY above the ground under it
+const TANK_CY = 1.3;
+const MUZZLE = 2.4;     // launch height (turret pivot) above the tank's base (m)
 const DT = 0.01;
+
+// Movement (genre staple of turn-based artillery games): a fuel budget per turn, slopes cost more, walls stop you.
+const FUEL = 100;        // per turn
+const FUEL_PER_M = 4;    // on flat ground → 25 m per turn
+const MAX_CLIMB = 60;    // steepest drivable slope (degrees); crater walls are steeper
+const EDGE = 4;          // tanks stay this far from the map edges (m)
+const DRIVE_SPEED = 8;   // m/s, used by the UI to animate driving
+// Falling: when an explosion digs out the ground under a tank it drops; drops beyond FALL_SAFE hurt.
+const FALL_SAFE = 3;     // m
+const FALL_DMG = 3;      // hp per metre beyond FALL_SAFE
 
 const PLANETS = {
   earth: { name: '地球', emoji: '🌍', g: 9.81, wind: 1.2 },
@@ -419,8 +444,8 @@ function gauss(rng) {
 
 function makeTerrain(rng) {
   const t = new Array(N);
-  const a1 = rng.int(6, 16), a2 = rng.int(3, 8), a3 = rng.int(1, 3);
-  const f1 = (2 * Math.PI) / rng.int(140, 240), f2 = (2 * Math.PI) / rng.int(40, 80), f3 = (2 * Math.PI) / rng.int(12, 24);
+  const a1 = rng.int(6, 16), a2 = rng.int(3, 8), a3 = rng.int(1, 3) * 0.5;
+  const f1 = (2 * Math.PI) / rng.int(140, 240), f2 = (2 * Math.PI) / rng.int(40, 80), f3 = (2 * Math.PI) / (rng.int(12, 24) * 1.5);
   const p1 = rng.next() * 6.28, p2 = rng.next() * 6.28, p3 = rng.next() * 6.28;
   const hill = rng.int(0, 28), hillW = rng.int(15, 30);
   for (let i = 0; i < N; i++) {
@@ -447,8 +472,8 @@ function newDuel({ seed, planet }) {
     seed: s, planet: planet || 'earth', g: P.g, terrain: makeTerrain(rng), rng,
     wind: 0, turn: 0, shots: 0, over: false, winner: null,
     players: [
-      { x: rng.int(14, 34), hp: 100, ammo: { heavy: WEAPONS.heavy.uses, triple: WEAPONS.triple.uses }, last: null, aim: { theta: 50, u: 0 } },
-      { x: L - rng.int(14, 34), hp: 100, ammo: { heavy: WEAPONS.heavy.uses, triple: WEAPONS.triple.uses }, last: null, aim: { theta: 130, u: 0 } },
+      { x: rng.int(14, 34), hp: 100, fuel: FUEL, ammo: { heavy: WEAPONS.heavy.uses, triple: WEAPONS.triple.uses }, last: null, aim: { theta: 50, u: 0 } },
+      { x: L - rng.int(14, 34), hp: 100, fuel: FUEL, ammo: { heavy: WEAPONS.heavy.uses, triple: WEAPONS.triple.uses }, last: null, aim: { theta: 130, u: 0 } },
     ],
   };
   st.players.forEach(p => { p.aim.u = Math.round(uMax(st) * 0.6); });
@@ -464,6 +489,41 @@ function rollWind(st, prev) {
 }
 
 const tankY = (st, i) => groundAt(st, st.players[i].x);
+
+// Signed slope (degrees) of the ground at x, uphill positive when travelling in direction dir (±1).
+function slopeAt(st, x, dir) {
+  const a = groundAt(st, x - 0.5), b = groundAt(st, x + 0.5);
+  return (Math.atan2((b - a) * (dir || 1), 1) * 180) / Math.PI;
+}
+
+// Pure: where would tank i end up driving `dist` metres (sign = direction)? Steps 0.1 m at a time.
+// Returns { x, fuel, moved, blocked: null | 'steep' | 'fuel' | 'edge' | 'tank' }.
+function planDrive(st, i, dist) {
+  const p = st.players[i], other = st.players[1 - i];
+  const dir = Math.sign(dist);
+  const maxRise = Math.tan((MAX_CLIMB * Math.PI) / 180);
+  const gap = 2 * TANK_R + 0.4;
+  let x = p.x, fuel = p.fuel == null ? FUEL : p.fuel, left = Math.abs(dist), blocked = null;
+  while (left > 1e-9 && dir) {
+    const s = Math.min(0.1, left);
+    const nx = x + dir * s;
+    if (nx < EDGE || nx > L - EDGE) { blocked = 'edge'; break; }
+    if (other && other.hp > 0 && Math.abs(nx - other.x) < gap && Math.abs(nx - other.x) < Math.abs(x - other.x)) { blocked = 'tank'; break; }
+    const rise = groundAt(st, nx) - groundAt(st, x);
+    if (rise / s > maxRise) { blocked = 'steep'; break; }
+    const path = Math.hypot(s, rise);
+    const cost = FUEL_PER_M * path * (1 + 1.2 * Math.max(0, rise / path)); // climbing burns more fuel
+    if (cost > fuel + 1e-9) { blocked = 'fuel'; break; }
+    fuel -= cost; x = nx; left -= s;
+  }
+  return { x, fuel: Math.max(0, fuel), moved: Math.abs(x - p.x), blocked };
+}
+
+function drive(st, i, dist) {
+  const r = planDrive(st, i, dist);
+  st.players[i].x = r.x; st.players[i].fuel = r.fuel;
+  return r;
+}
 
 // Trace one shell. Returns { points, end: {x,y}, reason: 'ground'|'tank'|'out', hitTank, t, apex }.
 function trace(st, from, theta, u) {
@@ -483,7 +543,7 @@ function trace(st, from, theta, u) {
     for (let j = 0; j < st.players.length; j++) {
       if (j === from && t < 0.4) continue;
       if (st.players[j].hp <= 0) continue;
-      const tx = st.players[j].x, ty = tankY(st, j) + 1;
+      const tx = st.players[j].x, ty = tankY(st, j) + TANK_CY;
       if ((x - tx) ** 2 + (y - ty) ** 2 < TANK_R * TANK_R) { points.push([x, y]); return { points, end: { x, y }, reason: 'tank', hitTank: j, t, apex }; }
     }
     if (x >= 0 && x <= L && y <= groundAt(st, x)) { points.push([x, y]); return { points, end: { x, y }, reason: 'ground', hitTank: null, t, apex }; }
@@ -515,6 +575,7 @@ function applyShot(st, plan) {
   const shooter = st.players[plan.from];
   if (plan.weapon !== 'std') shooter.ammo[plan.weapon] = Math.max(0, shooter.ammo[plan.weapon] - 1);
   const damage = st.players.map(() => 0);
+  const h0 = st.players.map((p, j) => tankY(st, j));
   let direct = false;
   for (const tr of plan.traces) {
     if (!tr.end || tr.reason === 'out') continue;
@@ -524,14 +585,17 @@ function applyShot(st, plan) {
       let d;
       if (tr.hitTank === j) { d = w.dmg; direct = direct || j !== plan.from; }
       else {
-        const dist = Math.hypot(x - p.x, y - (tankY(st, j) + 1));
+        const dist = Math.hypot(x - p.x, y - (tankY(st, j) + TANK_CY));
         d = dist < w.R ? Math.round(w.dmg * (1 - dist / w.R)) : 0;
       }
       damage[j] += d;
     });
     carve(st, x, y, w.R * 0.7);
   }
-  st.players.forEach((p, j) => { p.hp = Math.max(0, p.hp - damage[j]); });
+  // ground dug out from under a tank: it drops, and long drops hurt
+  const drop = st.players.map((p, j) => Math.max(0, h0[j] - tankY(st, j)));
+  const fall = drop.map((d, j) => (st.players[j].hp > 0 && d > FALL_SAFE ? Math.round((d - FALL_SAFE) * FALL_DMG) : 0));
+  st.players.forEach((p, j) => { p.hp = Math.max(0, p.hp - damage[j] - fall[j]); });
   shooter.last = { theta: plan.theta, u: plan.u, points: plan.traces[Math.floor(plan.traces.length / 2)].points };
   shooter.aim = { theta: plan.theta, u: plan.u };
   st.shots += 1;
@@ -541,9 +605,10 @@ function applyShot(st, plan) {
     st.winner = alive[0] ? 0 : alive[1] ? 1 : plan.from === 0 ? 1 : 0; // mutual KO: shooter loses
   } else {
     st.turn = 1 - st.turn;
+    st.players[st.turn].fuel = FUEL;
     st.wind = rollWind(st, st.wind);
   }
-  return { damage, direct };
+  return { damage, direct, fall, drop };
 }
 
 // Shot report for the learning panel (flat-ground textbook values vs. actual).
@@ -554,18 +619,16 @@ function report(st, tr, theta, u) {
 }
 
 const AI_LEVELS = {
-  easy: { name: '简单', sTheta: 4, sU: 0.08 },
-  normal: { name: '普通', sTheta: 2, sU: 0.035 },
-  hard: { name: '困难', sTheta: 0.6, sU: 0.012 },
+  easy: { name: '简单', sTheta: 4, sU: 0.08, move: 0.35 },
+  normal: { name: '普通', sTheta: 2, sU: 0.035, move: 0.5 },
+  hard: { name: '困难', sTheta: 0.6, sU: 0.012, move: 0.7 },
 };
 
-// AI: for several angles, bisect launch speed to land on the target; pick the best, then add aim noise.
-function aiAim(st, level, rngOverride) {
-  const me = st.turn, foe = 1 - me;
+// For several angles, bisect launch speed to land on the target; returns the best { theta, u, miss }.
+function solveAim(st, me, weapon) {
+  const foe = 1 - me;
   const tx = st.players[foe].x;
   const dirRight = tx > st.players[me].x;
-  const weapon = st.players[me].ammo.heavy > 0 && st.rng.next() < 0.3 ? 'heavy'
-    : st.players[me].ammo.triple > 0 && st.rng.next() < 0.3 ? 'triple' : 'std';
   const um = uMax(st, weapon);
   let best = null;
   for (let a = 20; a <= 85; a += 5) {
@@ -582,6 +645,15 @@ function aiAim(st, level, rngOverride) {
     }
     if (!best || sol.miss < best.miss || (sol.miss === best.miss && Math.abs(a - 45) < Math.abs(best.a - 45))) best = Object.assign({ a }, sol);
   }
+  return best;
+}
+
+// AI: solve, then add aim noise for its level.
+function aiAim(st, level, rngOverride) {
+  const me = st.turn;
+  const weapon = st.players[me].ammo.heavy > 0 && st.rng.next() < 0.3 ? 'heavy'
+    : st.players[me].ammo.triple > 0 && st.rng.next() < 0.3 ? 'triple' : 'std';
+  const best = solveAim(st, me, weapon);
   const L2 = AI_LEVELS[level] || AI_LEVELS.normal;
   const r = rngOverride || st.rng;
   return {
@@ -591,7 +663,33 @@ function aiAim(st, level, rngOverride) {
   };
 }
 
-return { L, HW, DX, N, TANK_R, MUZZLE, DT, PLANETS, WEAPONS, uMax, makeTerrain, groundAt, newDuel, tankY, trace, planShot, applyShot, report, AI_LEVELS, aiAim };
+// AI movement: maybe reposition before aiming. Returns a signed distance to drive, or 0.
+// Easy wanders; normal/hard look for a spot with a clean firing solution, preferring higher ground.
+function aiPlanMove(st, level) {
+  const me = st.turn, p = st.players[me];
+  const L2 = AI_LEVELS[level] || AI_LEVELS.normal;
+  if (st.rng.next() > L2.move) return 0;
+  const cands = [];
+  for (const dir of [-1, 1]) for (const d of [4, 8, 13, 20]) {
+    const r = planDrive(st, me, dir * d);
+    if (r.moved > 2 && !cands.some(c => Math.abs(c.x - r.x) < 1.5)) cands.push({ x: r.x, dist: r.x - p.x });
+  }
+  if (!cands.length) return 0;
+  if (level === 'easy') return st.rng.pick(cands).dist;
+  const x0 = p.x;
+  const score = (x) => {
+    p.x = x;
+    const sol = solveAim(st, me, 'std');
+    p.x = x0;
+    return (sol.miss < TANK_R ? 50 : -sol.miss) + 0.4 * (groundAt(st, x) - groundAt(st, x0)) + st.rng.next() * 3;
+  };
+  const stay = score(x0) + (level === 'hard' ? 4 : 1);
+  let best = null;
+  for (const c of cands) { c.s = score(c.x); if (!best || c.s > best.s) best = c; }
+  return best.s > stay ? best.dist : 0;
+}
+
+return { L, HW, DX, N, TANK_R, TANK_CY, MUZZLE, DT, FUEL, FUEL_PER_M, MAX_CLIMB, EDGE, DRIVE_SPEED, FALL_SAFE, FALL_DMG, PLANETS, WEAPONS, uMax, makeTerrain, groundAt, newDuel, tankY, slopeAt, planDrive, drive, trace, planShot, applyShot, report, AI_LEVELS, aiAim, aiPlanMove };
 })();
 
 // ---- src/core/graph.js ----
@@ -996,6 +1094,15 @@ function createAudio(isWx) {
     pop() { tone('sine', 700, 1300, 0.09, 0.3); noise(0.08, 0.25, 'bandpass', 2500); },
     spark() { noise(0.18, 0.35, 'highpass', 4000); tone('square', 1800, 600, 0.12, 0.06); },
     turn() { const t = ac.currentTime; tone('triangle', 660, 0, 0.12, 0.2, sfx, t); tone('triangle', 990, 0, 0.18, 0.2, sfx, t + 0.09); },
+    thud() { tone('sine', 85, 38, 0.22, 0.7); noise(0.18, 0.4, 'lowpass', 500, 120); },
+    clank() { tone('square', 190, 120, 0.08, 0.1); noise(0.05, 0.2, 'bandpass', 1800); },
+    whistle(dur) { // falling-shell whistle: pitch drops as it comes down
+      const t = ac.currentTime, d = Math.max(0.3, Math.min(2.5, dur || 1));
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(vary(1500), t); o.frequency.exponentialRampToValueAtTime(620, t + d);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.07, t + d * 0.35); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+      o.connect(g); g.connect(sfx); o.start(t); o.stop(t + d + 0.05);
+    },
     win() { const t = ac.currentTime; [523, 659, 784, 1046].forEach((f, i) => tone('triangle', f, 0, 0.28, 0.28, sfx, t + i * 0.11)); },
     lose() { const t = ac.currentTime; [392, 330, 262].forEach((f, i) => tone('triangle', f, 0, 0.35, 0.25, sfx, t + i * 0.16)); },
   };
@@ -1036,7 +1143,33 @@ function createAudio(isWx) {
     pump();
   }
 
+  // Continuous engine while a tank drives: low sawtooth rumble + filtered track rattle.
+  let eng = null;
+  function engineNodes() {
+    const o = ac.createOscillator(), o2 = ac.createOscillator(), f = ac.createBiquadFilter(), g = ac.createGain();
+    o.type = 'sawtooth'; o.frequency.value = 46; o2.type = 'square'; o2.frequency.value = 23;
+    f.type = 'lowpass'; f.frequency.value = 420; g.gain.value = 0;
+    o.connect(f); o2.connect(f); f.connect(g); g.connect(sfx);
+    const n = ac.createBufferSource(); n.buffer = noiseBuf; n.loop = true;
+    const nf = ac.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 1100; nf.Q.value = 1.5;
+    const ng = ac.createGain(); ng.gain.value = 0;
+    n.connect(nf); nf.connect(ng); ng.connect(sfx);
+    o.start(); o2.start(); n.start();
+    return { o, o2, g, ng };
+  }
+
   const api = {
+    engine(level) {
+      if (!ac) return;
+      try {
+        if (!eng) { if (level <= 0) return; eng = engineNodes(); }
+        const t = ac.currentTime, lv = muted ? 0 : Math.max(0, Math.min(1, level));
+        eng.g.gain.setTargetAtTime(lv * 0.45, t, 0.07);
+        eng.ng.gain.setTargetAtTime(lv * 0.1, t, 0.07);
+        eng.o.frequency.setTargetAtTime(46 + 26 * lv, t, 0.12);
+        eng.o2.frequency.setTargetAtTime(23 + 13 * lv, t, 0.12);
+      } catch (e) { /* never block gameplay on audio */ }
+    },
     unlock() {
       if (!init()) return;
       try { if (ac.state === 'suspended') ac.resume(); } catch (e) { /* ignore */ }
@@ -1065,29 +1198,30 @@ return { createAudio };
 // ---- src/ui/scenery.js ----
 __m["src/ui/scenery.js"] = (function () {
 
-// Duel scenery: planet skies, parallax ridges, clouds/stars, layered terrain, tanks.
+// Duel scenery: planet skies with parallax, layered terrain with scorch marks, surface props, tanks.
 // Luminance order (OpenGame readability rule): sky/background < terrain < tanks & projectiles.
 
 const THEME = {
   earth: {
     sky: ['#7fb8e6', '#cfe7f6', '#f7efd9'], far: '#a8c4c9', mid: '#93b79a',
     ground: ['#86b558', '#5f8c3c', '#4a3a26'], rim: '#a6d36b', edge: '#4c7a2c', pebble: 'rgba(60,45,30,0.25)',
-    debris: ['#6b5236', '#86b558', '#5a4128'], smoke: 'rgba(110,105,100,', ink: '#2b2b2b',
+    debris: ['#6b5236', '#86b558', '#5a4128'], smoke: 'rgba(110,105,100,', ink: '#2b2b2b', dust: 'rgba(150,125,90,',
   },
   mars: {
     sky: ['#c9744a', '#e8a97f', '#f6d6b8'], far: '#cf9372', mid: '#bd7754',
     ground: ['#b65a34', '#93411f', '#5e2814'], rim: '#d77a4f', edge: '#7b3315', pebble: 'rgba(70,25,10,0.3)',
-    debris: ['#93411f', '#d77a4f', '#6b2d14'], smoke: 'rgba(150,95,70,', ink: '#2b2b2b',
+    debris: ['#93411f', '#d77a4f', '#6b2d14'], smoke: 'rgba(150,95,70,', ink: '#2b2b2b', dust: 'rgba(200,120,80,',
   },
   moon: {
     sky: ['#070a16', '#141a2e', '#2b3149'], far: '#3a3f52', mid: '#4b5164',
     ground: ['#9b9ea6', '#73767e', '#46484f'], rim: '#c4c7ce', edge: '#5d6068', pebble: 'rgba(40,40,50,0.35)',
-    debris: ['#9b9ea6', '#c4c7ce', '#6d7078'], smoke: 'rgba(170,170,180,', ink: '#f2f2f2',
+    debris: ['#9b9ea6', '#c4c7ce', '#6d7078'], smoke: 'rgba(170,170,180,', ink: '#f2f2f2', dust: 'rgba(190,190,200,',
   },
 };
 
-// Pre-baked, seeded decorations so nothing flickers between frames.
-function makeScenery(rng, W, H) {
+// Pre-baked, seeded decorations so nothing flickers between frames. Props/tufts remember the ground
+// height they grew on (h0): once the ground under them is blown away they are gone.
+function makeScenery(rng, W, H, st, groundAt) {
   const ridge = (amp, base, n) => {
     const ph = [rng.next() * 6.28, rng.next() * 6.28, rng.next() * 6.28];
     const pts = [];
@@ -1100,24 +1234,37 @@ function makeScenery(rng, W, H) {
   const stars = [];
   for (let i = 0; i < 90; i++) stars.push({ x: rng.next(), y: rng.next() * 0.7, s: 0.6 + rng.next() * 1.4, tw: rng.next() * 6.28 });
   const clouds = [];
-  for (let i = 0; i < 6; i++) clouds.push({ x: rng.next() * 1.3 - 0.15, y: 0.12 + rng.next() * 0.3, s: 0.6 + rng.next() * 0.8 });
+  for (let i = 0; i < 6; i++) clouds.push({ x: rng.next() * 1.3 - 0.15, y: 0.1 + rng.next() * 0.25, s: 0.6 + rng.next() * 0.8 });
   const pebbles = [];
   for (let i = 0; i < 140; i++) pebbles.push({ x: rng.next(), d: 4 + rng.next() * 40, r: 0.8 + rng.next() * 1.8 });
-  return { far: ridge(0.09, 0.62, 60), mid: ridge(0.1, 0.72, 60), stars, clouds, pebbles, sun: { x: 0.12 + rng.next() * 0.2, y: 0.16 } };
+  const Lw = (st.terrain.length - 1) * 0.5;
+  const tufts = [];
+  for (let x = 1; x < Lw - 1; x += 0.9 + rng.next() * 0.8) tufts.push({ x, h0: groundAt(st, x), len: 0.5 + rng.next() * 0.8, lean: rng.next() * 2 - 1, k: rng.int(2, 3) });
+  const props = [];
+  const avoid = st.players.map(p => p.x);
+  const kinds = st.planet === 'earth' ? ['pine', 'pine', 'bush', 'rock'] : ['rock', 'rock', 'boulder'];
+  for (let i = 0; i < (st.planet === 'earth' ? 14 : 10); i++) {
+    const x = 6 + rng.next() * (Lw - 12);
+    if (avoid.some(a => Math.abs(a - x) < 7)) continue;
+    props.push({ x, h0: groundAt(st, x), kind: rng.pick(kinds), size: 0.8 + rng.next() * 0.7, alive: true, ph: rng.next() * 6.28 });
+  }
+  return { far: ridge(0.09, 0.6, 60), mid: ridge(0.1, 0.7, 60), stars, clouds, pebbles, tufts, props, sun: { x: 0.12 + rng.next() * 0.2, y: 0.14 }, scorch: [] };
 }
 
-function drawSky(ctx, W, H, planet, sc, now, wind) {
+// cam: { ox, oy } = how far the camera has moved from rest, in screen px (for parallax).
+function drawSky(ctx, W, H, planet, sc, now, wind, cam) {
   const T = THEME[planet];
+  const ox = cam ? cam.ox : 0, oy = cam ? cam.oy : 0;
   const g = ctx.createLinearGradient(0, 0, 0, H);
   g.addColorStop(0, T.sky[0]); g.addColorStop(0.55, T.sky[1]); g.addColorStop(1, T.sky[2]);
   ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
   if (planet === 'moon') {
     for (const s of sc.stars) {
       ctx.globalAlpha = 0.45 + 0.4 * Math.sin(now / 600 + s.tw);
-      ctx.fillStyle = '#fff'; ctx.fillRect(s.x * W, s.y * H, s.s, s.s);
+      ctx.fillStyle = '#fff'; ctx.fillRect(s.x * W - ox * 0.05, s.y * H - oy * 0.05, s.s, s.s);
     }
     ctx.globalAlpha = 1;
-    const ex = W * 0.78, ey = H * 0.2, er = Math.min(W, H) * 0.07; // Earth in the lunar sky
+    const ex = W * 0.78 - ox * 0.08, ey = H * 0.2 - oy * 0.08, er = Math.min(W, H) * 0.07; // Earth in the lunar sky
     const eg = ctx.createRadialGradient(ex - er * 0.3, ey - er * 0.3, er * 0.2, ex, ey, er);
     eg.addColorStop(0, '#7ec3ff'); eg.addColorStop(1, '#1f4f9a');
     ctx.fillStyle = eg; ctx.beginPath(); ctx.arc(ex, ey, er, 0, Math.PI * 2); ctx.fill();
@@ -1125,17 +1272,16 @@ function drawSky(ctx, W, H, planet, sc, now, wind) {
     ctx.beginPath(); ctx.ellipse(ex - er * 0.25, ey - er * 0.1, er * 0.35, er * 0.22, 0.6, 0, Math.PI * 2); ctx.fill();
     ctx.beginPath(); ctx.ellipse(ex + er * 0.35, ey + er * 0.35, er * 0.22, er * 0.15, -0.3, 0, Math.PI * 2); ctx.fill();
   } else {
-    const sx = sc.sun.x * W, sy = sc.sun.y * H, sr = Math.min(W, H) * (planet === 'mars' ? 0.035 : 0.055);
+    const sx = sc.sun.x * W - ox * 0.05, sy = sc.sun.y * H - oy * 0.05, sr = Math.min(W, H) * (planet === 'mars' ? 0.035 : 0.055);
     const glow = ctx.createRadialGradient(sx, sy, sr * 0.5, sx, sy, sr * 4);
     glow.addColorStop(0, planet === 'mars' ? 'rgba(255,235,200,0.7)' : 'rgba(255,250,215,0.85)');
     glow.addColorStop(1, 'rgba(255,250,215,0)');
     ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(sx, sy, sr * 4, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = planet === 'mars' ? '#fff1dc' : '#fff8d6';
     ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
-    // clouds drift with the wind (Earth) / dust haze (Mars)
     const drift = (now / 1000) * (6 + Math.abs(wind) * 14) * Math.sign(wind || 1);
     for (const c of sc.clouds) {
-      const x = ((((c.x * W + drift * c.s) % (W + 240)) + W + 240) % (W + 240)) - 120, y = c.y * H, s = c.s * 26;
+      const x = ((((c.x * W + drift * c.s - ox * 0.15) % (W + 240)) + W + 240) % (W + 240)) - 120, y = c.y * H - oy * 0.15, s = c.s * 26;
       ctx.fillStyle = planet === 'mars' ? 'rgba(255,225,200,0.35)' : 'rgba(255,255,255,0.8)';
       ctx.beginPath();
       ctx.arc(x, y, s, 0, Math.PI * 2); ctx.arc(x + s * 1.1, y + s * 0.15, s * 0.8, 0, Math.PI * 2);
@@ -1143,13 +1289,13 @@ function drawSky(ctx, W, H, planet, sc, now, wind) {
       ctx.fill();
     }
   }
-  const ridge = (pts, color, shift) => {
-    ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(-20, H + 20);
-    pts.forEach((v, i) => ctx.lineTo(-20 + (i / (pts.length - 1)) * (W + 40) + shift, v * H));
-    ctx.lineTo(W + 40, H + 20); ctx.closePath(); ctx.fill();
+  const ridge = (pts, color, f) => {
+    ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(-60, H + 400);
+    pts.forEach((v, i) => ctx.lineTo(-60 + (i / (pts.length - 1)) * (W + 120) - ox * f, v * H - oy * f));
+    ctx.lineTo(W + 60, H + 400); ctx.closePath(); ctx.fill();
   };
-  ridge(sc.far, T.far, 0);
-  ridge(sc.mid, T.mid, 0);
+  ridge(sc.far, T.far, 0.12);
+  ridge(sc.mid, T.mid, 0.25);
 }
 
 // Wind streaks across the sky: count and speed scale with |a|.
@@ -1168,75 +1314,184 @@ function drawWindStreaks(ctx, W, H, wind, now, light) {
   }
 }
 
-function drawTerrain(ctx, st, sx, sy, H, planet, sc, ds) {
+function drawTerrain(ctx, st, sx, sy, planet, sc, ds) {
   const T = THEME[planet];
+  const n = st.terrain.length, Lw = (n - 1) * 0.5;
+  const deep = sy(-400);
   const path = () => {
-    ctx.beginPath(); ctx.moveTo(sx(0), H + 20);
-    for (let i = 0; i < st.terrain.length; i += 2) ctx.lineTo(sx(i * 0.5), sy(st.terrain[i]));
-    ctx.lineTo(sx(st.terrain.length * 0.5), sy(st.terrain[st.terrain.length - 1]));
-    ctx.lineTo(sx(st.terrain.length * 0.5), H + 20); ctx.closePath();
+    ctx.beginPath(); ctx.moveTo(sx(-60), deep); ctx.lineTo(sx(-60), sy(st.terrain[0]));
+    for (let i = 0; i < n; i += 2) ctx.lineTo(sx(i * 0.5), sy(st.terrain[i]));
+    ctx.lineTo(sx(Lw), sy(st.terrain[n - 1])); ctx.lineTo(sx(Lw + 60), sy(st.terrain[n - 1]));
+    ctx.lineTo(sx(Lw + 60), deep); ctx.closePath();
   };
-  let top = H;
+  let top = sy(0);
   for (const v of st.terrain) top = Math.min(top, sy(v));
-  const g = ctx.createLinearGradient(0, top, 0, H);
-  g.addColorStop(0, T.ground[0]); g.addColorStop(0.45, T.ground[1]); g.addColorStop(1, T.ground[2]);
+  const g = ctx.createLinearGradient(0, top, 0, sy(-12));
+  g.addColorStop(0, T.ground[0]); g.addColorStop(0.5, T.ground[1]); g.addColorStop(1, T.ground[2]);
   path(); ctx.fillStyle = g; ctx.fill();
-  // pebbles follow the current surface, so craters keep their texture
   ctx.save(); path(); ctx.clip();
-  ctx.fillStyle = T.pebble;
-  const Lw = (st.terrain.length - 1) * 0.5;
+  // strata: faint darker bands following the surface
+  ctx.strokeStyle = 'rgba(0,0,0,0.06)'; ctx.lineWidth = 3 * ds / 4;
+  for (const d of [6, 13, 21]) {
+    ctx.beginPath();
+    for (let i = 0; i < n; i += 4) (i ? ctx.lineTo : ctx.moveTo).call(ctx, sx(i * 0.5), sy(st.terrain[i] - d));
+    ctx.stroke();
+  }
+  // pebbles follow the current surface, so craters keep their texture
+  ctx.fillStyle = T.pebble; ctx.beginPath();
   for (const p of sc.pebbles) {
-    const x = p.x * Lw, i = Math.round(x / 0.5);
-    ctx.beginPath(); ctx.arc(sx(x), sy(st.terrain[i]) + p.d * ds * 0.25 + 6, p.r, 0, Math.PI * 2); ctx.fill();
+    const x = p.x * Lw, i = Math.round(x / 0.5), cx = sx(x), cy = sy(st.terrain[i]) + p.d * ds * 0.25 + 6, r = p.r * ds / 4;
+    ctx.moveTo(cx + r, cy); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  }
+  ctx.fill();
+  // scorch marks from explosions
+  for (const m of sc.scorch) {
+    const x = sx(m.x), y = sy(m.y), r = m.r * ds * 1.35;
+    const sg = ctx.createRadialGradient(x, y, r * 0.2, x, y, r);
+    sg.addColorStop(0, 'rgba(25,18,12,0.55)'); sg.addColorStop(0.6, 'rgba(35,25,15,0.28)'); sg.addColorStop(1, 'rgba(35,25,15,0)');
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
   // surface: thick lighter rim + dark edge line
+  ctx.lineJoin = 'round';
   ctx.beginPath();
-  for (let i = 0; i < st.terrain.length; i += 2) (i ? ctx.lineTo : ctx.moveTo).call(ctx, sx(i * 0.5), sy(st.terrain[i]) + 2);
-  ctx.strokeStyle = T.rim; ctx.lineWidth = 4; ctx.lineJoin = 'round'; ctx.stroke();
+  for (let i = 0; i < n; i += 2) (i ? ctx.lineTo : ctx.moveTo).call(ctx, sx(i * 0.5), sy(st.terrain[i]) + 2);
+  ctx.strokeStyle = T.rim; ctx.lineWidth = 4; ctx.stroke();
   ctx.beginPath();
-  for (let i = 0; i < st.terrain.length; i += 2) (i ? ctx.lineTo : ctx.moveTo).call(ctx, sx(i * 0.5), sy(st.terrain[i]));
+  for (let i = 0; i < n; i += 2) (i ? ctx.lineTo : ctx.moveTo).call(ctx, sx(i * 0.5), sy(st.terrain[i]));
   ctx.strokeStyle = T.edge; ctx.lineWidth = 1.5; ctx.stroke();
 }
 
-// A small readable tank: treads, hull, turret, barrel (with recoil), hit flash, damage smoke handled by caller.
+// Grass on Earth (gone where the ground was blown away), props (trees, bushes, rocks) on every planet.
+function drawSurface(ctx, st, sx, sy, planet, sc, ds, groundAt, now, wind) {
+  const T = THEME[planet];
+  if (planet === 'earth') {
+    ctx.lineCap = 'round'; ctx.lineWidth = Math.max(1, ds * 0.22);
+    for (const odd of [0, 1]) {
+      ctx.strokeStyle = odd ? '#6ea845' : '#8fc95d'; ctx.beginPath();
+      for (const t of sc.tufts) {
+        const gy = groundAt(st, t.x);
+        if (gy < t.h0 - 0.4) continue;
+        const bx = sx(t.x), by = sy(gy);
+        const sway = Math.sin(now / 700 + t.x) * 0.15 + wind * 0.12;
+        for (let k = odd; k < t.k; k += 2) {
+          const a = -Math.PI / 2 + t.lean * 0.35 + (k - 1) * 0.35 + sway;
+          const len = t.len * ds * (1 - k * 0.15);
+          ctx.moveTo(bx + (k - 1) * ds * 0.15, by); ctx.lineTo(bx + Math.cos(a) * len, by + Math.sin(a) * len);
+        }
+      }
+      ctx.stroke();
+    }
+  }
+  for (const p of sc.props) {
+    if (!p.alive) continue;
+    const gy = groundAt(st, p.x);
+    if (gy < p.h0 - 0.8) { p.alive = false; continue; }
+    const x = sx(p.x), y = sy(gy), u = ds * p.size;
+    if (p.kind === 'pine') {
+      const sway = (Math.sin(now / 900 + p.ph) * 0.03 + wind * 0.025);
+      ctx.save(); ctx.translate(x, y); ctx.rotate(sway);
+      ctx.fillStyle = '#6b4a2b'; ctx.fillRect(-0.35 * u, -1.6 * u, 0.7 * u, 1.6 * u);
+      for (let k = 0; k < 3; k++) {
+        const w = (2.2 - k * 0.55) * u, yb = -(1.3 + k * 1.3) * u;
+        ctx.fillStyle = k % 2 ? '#3f7a3a' : '#4f8f45';
+        ctx.beginPath(); ctx.moveTo(-w, yb); ctx.lineTo(w, yb); ctx.lineTo(0, yb - 2.2 * u); ctx.closePath(); ctx.fill();
+      }
+      ctx.restore();
+    } else if (p.kind === 'bush') {
+      ctx.fillStyle = '#5c9a48';
+      ctx.beginPath(); ctx.arc(x - 0.8 * u, y - 0.6 * u, 0.9 * u, 0, Math.PI * 2); ctx.arc(x + 0.7 * u, y - 0.7 * u, 1.0 * u, 0, Math.PI * 2); ctx.arc(x, y - 1.3 * u, 1.0 * u, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.beginPath(); ctx.arc(x - 0.2 * u, y - 1.6 * u, 0.45 * u, 0, Math.PI * 2); ctx.fill();
+    } else {
+      const big = p.kind === 'boulder' ? 1.6 : 1;
+      const rg = ctx.createLinearGradient(x, y - 1.6 * u * big, x, y);
+      rg.addColorStop(0, T.rim); rg.addColorStop(1, T.edge);
+      ctx.fillStyle = rg;
+      ctx.beginPath(); ctx.ellipse(x, y - 0.45 * u * big, 1.2 * u * big, 0.75 * u * big, 0, Math.PI, 0); ctx.fill();
+    }
+  }
+}
+
+// Remove props caught in a blast; returns the ones destroyed (for debris).
+function blastProps(sc, x, y, r) {
+  const hitList = [];
+  for (const p of sc.props) {
+    if (!p.alive) continue;
+    if (Math.hypot(p.x - x, p.h0 - y) < r) { p.alive = false; hitList.push(p); }
+  }
+  return hitList;
+}
+
+// A readable tank with moving treads. Drawn in "design units"; o.scale maps them to the world
+// (the app passes scale so the turret pivot sits exactly MUZZLE metres above the ground).
 function drawTank(ctx, x, y, o) {
-  const { color, theta, recoil = 0, flash = 0, dead = false, slope = 0, bob = 0 } = o;
+  const { color, theta, recoil = 0, flash = 0, dead = false, slope = 0, bob = 0, scale = 1, wheel = 0, sway = 0 } = o;
   ctx.save();
   ctx.translate(x, y + bob);
-  ctx.rotate(-slope);
+  ctx.scale(scale, scale);
   const body = dead ? '#3d3b38' : color;
-  // shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.beginPath(); ctx.ellipse(0, 1, 16, 3, 0, 0, Math.PI * 2); ctx.fill();
-  // barrel (drawn first so the turret covers its root)
-  const a = (theta * Math.PI) / 180, len = 18 - recoil * 6;
-  ctx.strokeStyle = dead ? '#2a2826' : '#2b2b2b'; ctx.lineWidth = 4.5; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(0, -13); ctx.lineTo(Math.cos(a) * len, -13 - Math.sin(a) * len); ctx.stroke();
-  ctx.lineWidth = 6.5;
-  ctx.beginPath(); ctx.moveTo(Math.cos(a) * (len - 1), -13 - Math.sin(a) * (len - 1)); ctx.lineTo(Math.cos(a) * len, -13 - Math.sin(a) * len); ctx.stroke();
-  // treads
-  ctx.fillStyle = '#2f2f2f';
+  ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.beginPath(); ctx.ellipse(0, 1, 17, 3, -slope, 0, Math.PI * 2); ctx.fill();
+  // hull + tracks follow the ground slope
+  ctx.save();
+  ctx.rotate(-slope);
+  ctx.fillStyle = '#2a2a2a';
   ctx.beginPath(); ctx.moveTo(-14, -1); ctx.lineTo(14, -1); ctx.arc(14, -4.5, 3.5, Math.PI / 2, -Math.PI / 2, true); ctx.lineTo(-14, -8); ctx.arc(-14, -4.5, 3.5, -Math.PI / 2, Math.PI / 2, true); ctx.fill();
-  ctx.fillStyle = '#6a6a6a';
-  for (let i = -10; i <= 10; i += 6.7) { ctx.beginPath(); ctx.arc(i, -4.5, 2, 0, Math.PI * 2); ctx.fill(); }
-  // hull
-  ctx.fillStyle = body;
-  ctx.beginPath(); ctx.moveTo(-15, -8); ctx.lineTo(15, -8); ctx.lineTo(11, -14); ctx.lineTo(-11, -14); ctx.closePath(); ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.28)'; ctx.fillRect(-11, -14, 22, 2);
-  // turret
-  ctx.fillStyle = body; ctx.beginPath(); ctx.arc(0, -13, 7, Math.PI, 0); ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.3)'; ctx.beginPath(); ctx.arc(-2, -16, 2.2, 0, Math.PI * 2); ctx.fill();
-  ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 1.2;
-  ctx.beginPath(); ctx.moveTo(-15, -8); ctx.lineTo(15, -8); ctx.lineTo(11, -14); ctx.lineTo(-11, -14); ctx.closePath(); ctx.stroke();
-  ctx.beginPath(); ctx.arc(0, -13, 7, Math.PI, 0); ctx.stroke();
-  if (flash > 0) { // white hit flash
+  // track links slide along the top and bottom runs
+  ctx.strokeStyle = '#555'; ctx.lineWidth = 0.9;
+  const off = ((wheel * 2.2) % 3 + 3) % 3;
+  for (let k = -15 + off; k <= 15; k += 3) {
+    ctx.beginPath(); ctx.moveTo(k, -8); ctx.lineTo(k, -6.9); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-k, -1); ctx.lineTo(-k, -2.1); ctx.stroke();
+  }
+  // road wheels with rotating spokes
+  for (let i = -11; i <= 11; i += 5.5) {
+    ctx.fillStyle = '#6a6a6a'; ctx.beginPath(); ctx.arc(i, -4.5, 2.3, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#3d3d3d'; ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.moveTo(i + Math.cos(wheel) * 2, -4.5 + Math.sin(wheel) * 2); ctx.lineTo(i - Math.cos(wheel) * 2, -4.5 - Math.sin(wheel) * 2); ctx.stroke();
+    ctx.fillStyle = '#8a8a8a'; ctx.beginPath(); ctx.arc(i, -4.5, 0.8, 0, Math.PI * 2); ctx.fill();
+  }
+  const hg = ctx.createLinearGradient(0, -14, 0, -8);
+  hg.addColorStop(0, dead ? '#4a4744' : shade(body, 0.25)); hg.addColorStop(1, dead ? '#2f2d2b' : shade(body, -0.2));
+  ctx.fillStyle = hg;
+  ctx.beginPath(); ctx.moveTo(-16, -8); ctx.lineTo(16, -8); ctx.lineTo(12, -14); ctx.lineTo(-12, -14); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.fillRect(-16, -9.6, 32, 1.6);
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.moveTo(-16, -8); ctx.lineTo(16, -8); ctx.lineTo(12, -14); ctx.lineTo(-12, -14); ctx.closePath(); ctx.stroke();
+  ctx.restore();
+  // turret stays upright on its pivot (0, -13) = the launch point, so the barrel shows the true angle θ
+  ctx.strokeStyle = dead ? '#2a2826' : '#3a3a3a'; ctx.lineWidth = 0.9;
+  ctx.beginPath(); ctx.moveTo(-4, -18); ctx.quadraticCurveTo(-4 + sway * 2, -24, -4 + sway * 5, -29); ctx.stroke();
+  ctx.fillStyle = dead ? '#555' : '#e74c3c'; ctx.beginPath(); ctx.arc(-4 + sway * 5, -29, 1.1, 0, Math.PI * 2); ctx.fill();
+  const a = (theta * Math.PI) / 180, len = 18 - recoil * 6;
+  ctx.strokeStyle = dead ? '#2a2826' : '#2b2b2b'; ctx.lineWidth = 4.2; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(0, -13); ctx.lineTo(Math.cos(a) * len, -13 - Math.sin(a) * len); ctx.stroke();
+  ctx.lineWidth = 6.2; ctx.lineCap = 'butt';
+  ctx.beginPath(); ctx.moveTo(Math.cos(a) * (len - 3), -13 - Math.sin(a) * (len - 3)); ctx.lineTo(Math.cos(a) * len, -13 - Math.sin(a) * len); ctx.stroke();
+  const tg = ctx.createRadialGradient(-2.5, -16.5, 1, 0, -13, 8);
+  tg.addColorStop(0, dead ? '#55524e' : shade(body, 0.35)); tg.addColorStop(1, body);
+  ctx.fillStyle = tg; ctx.beginPath(); ctx.arc(0, -12, 7, Math.PI, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(1.5, -18, 3.5, 1.4); // hatch
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.arc(0, -12, 7, Math.PI, 0); ctx.stroke();
+  if (dead) {
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.moveTo(-6, -14); ctx.lineTo(-3, -10); ctx.lineTo(-5, -8); ctx.moveTo(5, -13); ctx.lineTo(8, -10); ctx.stroke();
+  }
+  if (flash > 0) {
     ctx.globalAlpha = flash; ctx.fillStyle = '#fff';
-    ctx.beginPath(); ctx.arc(0, -9, 17, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(0, -9, 18, 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
 }
 
-return { THEME, makeScenery, drawSky, drawWindStreaks, drawTerrain, drawTank };
+// lighten (+) / darken (−) a #rrggbb colour
+function shade(hex, k) {
+  const n = parseInt(hex.slice(1), 16);
+  const f = (c) => Math.max(0, Math.min(255, Math.round(k >= 0 ? c + (255 - c) * k : c * (1 + k))));
+  return `rgb(${f(n >> 16)},${f((n >> 8) & 255)},${f(n & 255)})`;
+}
+
+return { THEME, makeScenery, drawSky, drawWindStreaks, drawTerrain, drawSurface, blastProps, drawTank };
 })();
 
 // ---- src/ui/app.js ----
@@ -1244,11 +1499,11 @@ __m["src/ui/app.js"] = (function () {
 var { C, rr, text, wrap, para, paperBg } = __m["src/ui/draw.js"];
 var { compile, pretty } = __m["src/core/expr.js"];
 var { makeRng } = __m["src/core/rng.js"];
-var { L: WL, HW, PLANETS, WEAPONS, newDuel, planShot, applyShot, aiAim, uMax, tankY, groundAt, trace, report, AI_LEVELS, MUZZLE } = __m["src/core/artillery.js"];
+var { L: WL, PLANETS, WEAPONS, newDuel, planShot, applyShot, aiAim, aiPlanMove, uMax, tankY, groundAt, trace, report, AI_LEVELS, MUZZLE, FUEL, DRIVE_SPEED, drive } = __m["src/core/artillery.js"];
 var { XMAX, YMAX, newGraphGame, simulate, applyGraphShot, aiChoose, activeIndex, relative, dirOf, GRAPH_AI } = __m["src/core/graph.js"];
 var { createJuice } = __m["src/ui/juice.js"];
 var { createAudio } = __m["src/ui/audio.js"];
-var { THEME, makeScenery, drawSky, drawWindStreaks, drawTerrain, drawTank } = __m["src/ui/scenery.js"];
+var { THEME, makeScenery, drawSky, drawWindStreaks, drawTerrain, drawSurface, blastProps, drawTank } = __m["src/ui/scenery.js"];
 
 
 
@@ -1290,6 +1545,7 @@ function createApp(P) {
     profile: Object.assign({ duel: {}, graph: {}, games: 0, mute: false }, P.storage.get(PROFILE_KEY) || {}),
     duel: null, graph: null, anim: null, result: null, aiAt: 0, aiPlan: null, sc: null, tankFx: null, stats: null, confetti: [],
     weapon: 'std', exprs: ['', ''], lastPath: [null, null], err: '', marker: null, aiming: false, downHit: null, press: null, helpOpen: false, tip: 0,
+    hold: null, dragFn: null, keys: {}, ai: null, focus: null, ko: null, driving: null,
   };
   A.setMuted(S.profile.mute);
 
@@ -1305,7 +1561,11 @@ function createApp(P) {
   };
   const sameRect = (a, b) => a && b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
 
-  function hit(x, y, w, h, onTap, sfx) { if (!S.block && onTap) S.hits.push({ x, y, w, h, onTap, sfx }); }
+  // onTap fires on release; opts.hold(dt, first, h) runs every frame while pressed; opts.drag(x, y) follows the finger
+  function hit(x, y, w, h, onTap, sfx, opts) {
+    if (S.block || !(onTap || opts)) return;
+    S.hits.push(Object.assign({ x, y, w, h, onTap, sfx }, opts || {}));
+  }
   function findHit(x, y) {
     for (let i = S.hits.length - 1; i >= 0; i--) {
       const h = S.hits[i];
@@ -1323,7 +1583,7 @@ function createApp(P) {
     rr(ctx, x, y + oy, w, h, opt.r || 9, dis ? '#cfc8ba' : (opt.fill || C.blue), opt.stroke || null, opt.lw);
     if (down) rr(ctx, x, y + oy, w, h, opt.r || 9, 'rgba(0,0,0,0.14)');
     text(ctx, label, x + w / 2, y + h / 2 + 1 + oy, { size: opt.size || 14, bold: opt.bold !== false, color: dis ? '#8d877b' : (opt.color || C.white), align: 'center' });
-    if (!dis) hit(x, y, w, h, onTap, opt.sfx || 'click');
+    if (!dis) hit(x, y, w, h, onTap, opt.sfx || 'click', opt.hold ? { hold: opt.hold } : null);
   }
   function choice(x, y, w, h, label, active, onTap) {
     btn(x, y, w, h, label, onTap, { fill: active ? C.ink : C.white, color: active ? C.white : C.ink, stroke: active ? null : '#bdb4a2', size: 13 });
@@ -1337,22 +1597,64 @@ function createApp(P) {
   // ---------------- input ----------------
   P.handlers.down = (x, y) => {
     A.unlock(); // audio may only start after a user gesture
-    S.downHit = findHit(x, y);
-    S.press = S.downHit ? { x: S.downHit.x, y: S.downHit.y, w: S.downHit.w, h: S.downHit.h } : null;
-    if (!S.downHit && S.scene === 'duel' && canAim()) { S.aiming = true; aimTo(x, y); }
-    else if (!S.downHit && S.scene === 'graph' && !S.result) markPoint(x, y);
+    const h = findHit(x, y);
+    S.downHit = h;
+    S.press = h ? { x: h.x, y: h.y, w: h.w, h: h.h } : null;
+    if (h && h.hold) { S.downHit = null; S.hold = { fn: h.hold, t0: S.now, lastRep: S.now }; A.play(h.sfx || 'key'); h.hold(0, true, S.hold); }
+    else if (h && h.drag) { S.downHit = null; S.dragFn = h.drag; h.drag(x, y); }
+    else if (!h && S.scene === 'duel' && canAim() && y < H - SB - BOT) { S.aiming = true; aimTo(...toBase(x, y)); }
+    else if (!h && S.scene === 'graph' && !S.result) markPoint(x, y);
     render();
   };
-  P.handlers.move = (x, y) => { if (S.aiming) aimTo(x, y); };
+  P.handlers.move = (x, y) => {
+    if (S.aiming && canAim()) aimTo(...toBase(x, y));
+    else if (S.dragFn) S.dragFn(x, y);
+  };
   P.handlers.up = (x, y) => {
     A.unlock(); // iOS Safari only unlocks audio on touchend
     S.press = null;
+    if (S.hold) { S.hold = null; return; }
+    if (S.dragFn) { S.dragFn = null; return; }
     if (S.aiming) { S.aiming = false; return; }
     const d = S.downHit; S.downHit = null;
     if (!d) return;
     // tap regions are rebuilt every frame, so match by position, not object identity
     const h = findHit(x, y);
     if (h && sameRect(h, d)) { A.play(h.sfx); h.onTap(x, y); render(); }
+  };
+  // desktop keyboard: ←→/AD drive · ↑↓/WS raise/lower the barrel · Q/E speed · Space fire · 1-3 shells
+  // (function cannon: type the formula, Enter fires). Returns true when the key was used.
+  P.handlers.key = (k, down, repeat) => {
+    if (k === '*blur*') { S.keys = {}; return false; }
+    if (down) A.unlock();
+    const lk = k.length === 1 ? k.toLowerCase() : k.toLowerCase();
+    if (S.scene === 'duel' && S.duel) {
+      if (lk === 'arrowleft' || lk === 'a') { S.keys.left = down; return true; }
+      if (lk === 'arrowright' || lk === 'd') { S.keys.right = down; return true; }
+      if (!down || !canAim()) return ['arrowup', 'arrowdown', ' '].includes(lk);
+      const p = S.duel.players[S.duel.turn];
+      const up = p.aim.theta <= 90 ? 0.5 : -0.5;
+      if (lk === 'arrowup' || lk === 'w') { nudge(up, 0); return true; }
+      if (lk === 'arrowdown' || lk === 's') { nudge(-up, 0); return true; }
+      if (lk === 'e' || lk === 'pageup' || lk === '=' || lk === '+') { nudge(0, 0.5); return true; }
+      if (lk === 'q' || lk === 'pagedown' || lk === '-') { nudge(0, -0.5); return true; }
+      if ((lk === ' ' || lk === 'enter') && !repeat) { A.play('tick'); fireDuel(p.aim.theta, p.aim.u, S.weapon); return true; }
+      if (lk === '1' || lk === '2' || lk === '3') {
+        const w = ['std', 'heavy', 'triple'][+lk - 1];
+        if (w === 'std' || p.ammo[w] > 0) { S.weapon = w; A.play('key'); }
+        return true;
+      }
+      return false;
+    }
+    if (S.scene === 'graph' && S.graph && down && !S.result && !S.helpOpen) {
+      const st = S.graph;
+      if (!(isHumanTurn() && !S.anim && !st.over)) return false;
+      if (k === 'Enter') { if (S.exprs[st.turnTeam]) { A.play('tick'); fireGraph(S.exprs[st.turnTeam]); } return true; }
+      if (k === 'Backspace') { keyInput('⌫'); A.play('key'); return true; }
+      if (k === 'Escape') { keyInput('清空'); return true; }
+      if (/^[0-9a-z.+\-*/^()]$/i.test(k)) { keyInput(lk); A.play('key'); return true; }
+    }
+    return false;
   };
   P.handlers.hide = () => A.suspend();
   P.handlers.show = () => A.resume();
@@ -1466,17 +1768,19 @@ function createApp(P) {
 
   function startGame() {
     const seed = (Date.now() ^ Math.floor(Math.random() * 1e9)) >>> 0;
-    S.result = null; S.anim = null; S.aiAt = 0; S.aiPlan = null; S.err = ''; S.marker = null; S.weapon = 'std';
+    S.result = null; S.anim = null; S.aiAt = 0; S.aiPlan = null; S.err = ''; S.marker = null; S.weapon = 'std'; S.hold = null; S.dragFn = null;
     S.confetti = []; S.banner = null; J.clear(); A.setMood('calm');
     S.stats = { shots: [0, 0], hits: [0, 0], direct: [0, 0], dmg: [0, 0], kills: [0, 0] };
     const first = S.cfg.opp === 'pvp' ? '红方先手' : '你的回合';
     if (S.cfg.mode === 'duel') {
       S.duel = newDuel({ seed, planet: S.cfg.planet });
-      S.sc = makeScenery(makeRng(seed ^ 0x5eed), W, H);
-      S.tankFx = [0, 1].map(() => ({ recoil: 0, flash: 0, bob: 0 }));
+      S.sc = makeScenery(makeRng(seed ^ 0x5eed), W, H, S.duel, groundAt);
+      S.tankFx = [0, 1].map(j => ({ recoil: 0, flash: 0, bob: 0, y: tankY(S.duel, j), vy: 0, slope: 0, wheel: 0, speed: 0, sway: 0, pendingFall: 0, ghost: 100, lastX: null, driveAt: 0 }));
+      S.ai = null; S.hold = null; S.dragFn = null; S.keys = {}; S.focus = null; S.ko = null; S.driving = null;
+      CAM.x = W / 2; CAM.y = H / 2; CAM.z = 1;
       S.scene = 'duel';
       banner(first, TEAM[0].color, 150);
-      toast('在场地上拖动瞄准（方向 = 角度，长度 = 速度），再点「开火」', 3800);
+      toast(P.touch ? '拖动场地瞄准 · 按住 ◀ ▶ 开动坦克 · 点「开火」' : '拖动瞄准 · ←→ 开动 · ↑↓ 角度 · Q/E 速度 · 空格 开火', 4200);
     } else {
       S.graph = newGraphGame({ seed, perTeam: S.cfg.perTeam });
       S.exprs = ['', ''];
@@ -1546,16 +1850,38 @@ function createApp(P) {
   }
 
   // ================= DUEL =================
-  let ds = 1, dox = 0;
+  // Base mapping: the whole 200 m world fits the screen width and ground level (y = 0) sits on top of the
+  // control bar. A camera (zoom + pan, like the genre's shell-following camera) is applied on top as a canvas
+  // transform, so terrain, tanks, particles and numbers all live in the same base coordinates.
+  const BOT = 66; // control bar height
+  let ds = 1, dox = 0, gy0 = 0;
   const sx = (x) => dox + x * ds;
-  const sy = (y) => H - y * ds;
+  const sy = (y) => gy0 - y * ds;
+  const CAM = { x: W / 2, y: H / 2, z: 1 };
+  const toBase = (x, y) => [(x - W / 2) / CAM.z + CAM.x, (y - H / 2) / CAM.z + CAM.y];
+  const toScreen = (bx, by) => [(bx - CAM.x) * CAM.z + W / 2, (by - CAM.y) * CAM.z + H / 2];
+  const tankK = () => (MUZZLE * ds) / 13; // drawTank design units → base px (turret pivot = MUZZLE m)
 
-  function canAim() { return S.duel && !S.duel.over && !S.anim && isHumanTurn() && !S.result; }
+  function layoutDuel() {
+    ds = Math.min((W - SL - SR) / WL, (H - SB - BOT - 54) / 66);
+    dox = SL + (W - SL - SR - WL * ds) / 2;
+    gy0 = H - SB - BOT;
+  }
 
-  function aimTo(x, y) {
+  function canAim() { return S.scene === 'duel' && S.duel && !S.duel.over && !S.anim && isHumanTurn() && !S.result; }
+
+  const tankBase = (j) => [sx(S.duel.players[j].x), sy(S.tankFx[j].y)];
+  const tilt = (st, j) => Math.atan((groundAt(st, st.players[j].x + 2.5) - groundAt(st, st.players[j].x - 2.5)) / 5);
+  function muzzleBase(j) {
+    const [x, y] = tankBase(j), k = tankK();
+    const a = (S.duel.players[j].aim.theta * Math.PI) / 180;
+    return [x + Math.cos(a) * 18 * k, y - 13 * k - Math.sin(a) * 18 * k, a];
+  }
+
+  function aimTo(bx, by) {
     const st = S.duel, me = st.turn;
-    const tx = sx(st.players[me].x), ty = sy(tankY(st, me) + MUZZLE);
-    const dx = x - tx, dy = ty - y;
+    const tx = sx(st.players[me].x), ty = sy(S.tankFx[me].y + MUZZLE);
+    const dx = bx - tx, dy = ty - by;
     let th = (Math.atan2(dy, dx) * 180) / Math.PI;
     if (th < 0) th = dx >= 0 ? 0 : 180;
     const um = uMax(st, S.weapon);
@@ -1569,27 +1895,58 @@ function createApp(P) {
     a.theta = Math.max(0, Math.min(180, Math.round((a.theta + dt) * 2) / 2));
     a.u = Math.max(0, Math.min(uMax(st, S.weapon), Math.round((a.u + du) * 10) / 10));
   }
-
-  const tankScreen = (st, j) => [sx(st.players[j].x), sy(tankY(st, j))];
-  const tankSlope = (st, j) => {
-    const x = st.players[j].x;
-    return Math.atan((groundAt(st, x + 2.5) - groundAt(st, x - 2.5)) / 5) * 0.8;
+  // ± buttons: one step on press, then auto-repeat while held
+  const repeater = (fn) => (dt, first, h) => {
+    if (!canAim()) return;
+    if (first) { fn(); return; }
+    if (S.now - h.t0 > 380 && S.now - h.lastRep > 55) { h.lastRep = S.now; fn(); }
   };
-  function muzzle(st, j) {
-    const [x, y] = tankScreen(st, j);
-    const a = (st.players[j].aim.theta * Math.PI) / 180;
-    return [x + Math.cos(a) * 18, y - 13 - Math.sin(a) * 18, a];
-  }
 
+  // ---- driving ----
+  function driveStep(dir, dt, maxDist, quiet) {
+    const st = S.duel, me = st.turn, fx = S.tankFx[me];
+    fx.speed = Math.min(1, fx.speed + dt * 4);
+    let want = DRIVE_SPEED * (0.25 + 0.75 * fx.speed) * dt;
+    if (maxDist != null) want = Math.min(want, maxDist);
+    const r = drive(st, me, dir * want);
+    S.driving = { dir, at: S.now };
+    fx.driveAt = S.now;
+    if (r.moved > 0) {
+      const k = tankK(), [bx, by] = tankBase(me), T = THEME[st.planet];
+      fx.wheel += (dir * r.moved) / 0.45;
+      fx.sway = Math.max(-1.2, Math.min(1.2, fx.sway - dir * r.moved * 0.9));
+      if (Math.random() < dt * 28) J.add({ kind: 'smoke', x: bx - dir * 13 * k, y: by - 1, vx: -dir * (20 + Math.random() * 25), vy: -10 - Math.random() * 15, drag: 1.6, life: 0.6 + Math.random() * 0.4, size: 1.5 + Math.random() * 2.5, color: T.dust });
+      if (Math.random() < dt * 7) J.add({ kind: 'smoke', x: bx - dir * 14 * k, y: by - 12 * k, vx: -dir * 8, vy: -14, drag: 1, life: 0.8, size: 1.5, color: 'rgba(70,70,70,' });
+    }
+    if (r.blocked && r.moved < want * 0.5) {
+      fx.speed = 0;
+      if (!quiet && (!S.blockMsgAt || S.now - S.blockMsgAt > 1300)) {
+        S.blockMsgAt = S.now;
+        toast({ steep: '坡太陡了，开不上去', fuel: '油量用完了，这回合不能再开', edge: '已经到地图边缘了', tank: '前面有坦克挡着' }[r.blocked], 1400);
+        A.play('clank'); fx.bob = -1.5;
+      }
+      return false;
+    }
+    return true;
+  }
+  const moveHold = (dir) => (dt) => { if (canAim() && dt > 0) driveStep(dir, dt); };
+
+  // ---- firing ----
   function fireDuel(theta, u, weapon) {
     const st = S.duel;
+    if (weapon !== 'std' && st.players[st.turn].ammo[weapon] <= 0) weapon = 'std';
+    S.hold = null; S.keys.left = S.keys.right = false;
     const plan = planShot(st, theta, u, weapon);
     const tmax = Math.max(...plan.traces.map(t => t.t));
-    S.anim = { kind: 'duel', plan, start: S.gt, dur: Math.max(900, Math.min(2600, tmax * 450)) };
+    const mid = plan.traces[Math.floor(plan.traces.length / 2)];
+    let apex = 0;
+    mid.points.forEach((p, i) => { if (p[1] > mid.points[apex][1]) apex = i; });
+    S.anim = { kind: 'duel', plan, start: S.gt, dur: Math.max(1100, Math.min(3200, tmax * 520)), apexF: apex / mid.points.length, whistled: false, head: null, headW: null };
     S.weapon = 'std';
     S.stats.shots[st.turn] += 1;
     st.players[st.turn].aim = { theta, u };
-    const [mx, my, a] = muzzle(st, st.turn);
+    S.tankFx[st.turn].lastX = st.players[st.turn].x;
+    const [mx, my, a] = muzzleBase(st.turn);
     S.tankFx[st.turn].recoil = 1;
     J.burst('small', mx, my, { now: S.now, dir: a, spread: 0.7, speed: 1.3, colors: ['#fff3c4', '#ffc35a', '#ff8a3d'], flash: weapon === 'heavy' ? 26 : 18, smokeColor: THEME[st.planet].smoke, wind: st.wind * 20, mult: 1.5 });
     A.play('fire', weapon === 'heavy');
@@ -1607,141 +1964,231 @@ function createApp(P) {
       if (!tr.end || tr.reason === 'out') continue;
       const x = sx(tr.end.x), y = sy(tr.end.y);
       const direct = tr.hitTank != null && tr.hitTank !== shooter;
-      const tier = direct ? 'heavy' : 'medium';
       if (direct) biggest = 'heavy';
-      J.burst(tier, x, y, {
+      J.burst(direct ? 'heavy' : 'medium', x, y, {
         now: S.now, mult: multi * (w.R / 8), debris: T.debris, smokeColor: T.smoke, wind: st.wind * 20,
         ring: w.R * ds * 1.4, flash: w.R * ds * 1.8, shake: direct ? 1 : 0.7, speed: 1.2,
       });
+      S.sc.scorch.push({ x: tr.end.x, y: tr.end.y, r: w.R * 0.75 });
+      if (S.sc.scorch.length > 40) S.sc.scorch.shift();
+      for (const p of blastProps(S.sc, tr.end.x, tr.end.y, w.R * 0.9)) {
+        const cols = p.kind === 'pine' || p.kind === 'bush' ? ['#4f8f45', '#6b4a2b', '#3f7a3a'] : T.debris;
+        J.burst('small', sx(p.x), sy(p.h0) - 4, { now: S.now, debris: cols, smoke: false, shake: 0, mult: 1.2, colors: ['#ffd27a'] });
+      }
     }
     A.play('boom', w.R / 12);
     const foe = 1 - shooter;
     res.damage.forEach((d, j) => {
       if (d <= 0) return;
-      const [tx, ty] = tankScreen(st, j);
+      const [tx, ty] = tankBase(j);
       S.tankFx[j].flash = 1; S.tankFx[j].bob = -6;
       J.number(`-${d}`, tx, ty - 34, j === shooter ? C.gold : C.red, res.direct && j === foe);
       if (j === foe) { S.stats.hits[shooter] += 1; S.stats.dmg[shooter] += d; }
     });
+    res.fall.forEach((f, j) => { S.tankFx[j].pendingFall = f; if (j === foe && f > 0) S.stats.dmg[shooter] += f; });
     if (res.damage[foe] > 0) { A.play('hit'); P.vibrate(true); }
-    if (res.direct) { S.stats.direct[shooter] += 1; const [tx, ty] = tankScreen(st, foe); J.number('直击！', tx, ty - 64, C.gold, true); }
+    if (res.direct) { S.stats.direct[shooter] += 1; const [tx, ty] = tankBase(foe); J.number('直击！', tx, ty - 64, C.gold, true); }
     const mid = plan.traces[Math.floor(plan.traces.length / 2)];
+    if (mid.end && mid.reason !== 'out') S.focus = { x: sx(mid.end.x), y: sy(mid.end.y), until: S.now + 900 };
     const r = report(st, mid, plan.theta, plan.u);
     const parts = [`飞行 ${r.t.toFixed(2)} s`, `最高 +${r.apexRise.toFixed(1)} m`];
     if (r.range != null && mid.reason !== 'out') parts.push(`水平位移 ${r.range.toFixed(1)} m`); else parts.push('飞出场地');
     toast(parts.join(' · '), 2600);
     if (st.over) {
       const loser = 1 - st.winner;
-      const [lx, ly] = tankScreen(st, loser);
+      const [lx, ly] = tankBase(loser);
       J.burst('heavy', lx, ly - 8, { now: S.now, mult: 2, debris: ['#3d3b38', '#2b2b2b', TEAM[loser].color], ring: 70, flash: 80, smokeColor: 'rgba(50,50,50,', speed: 1.5 });
       J.slowUntil = S.now + 900; J.slow = 0.3; // KO slow-mo
+      S.ko = { x: lx, y: ly, until: S.now + 1700 };
       A.play('boom', 1);
       finish(st.winner);
     } else {
-      S.aiAt = 0;
+      S.ai = null;
       const lowHp = st.players.some(p => p.hp <= 40);
       A.setMood(lowHp ? 'tense' : 'calm');
       const who = S.cfg.opp === 'pvp' ? `${TEAM[st.turn].name}回合` : (st.turn === 0 ? '你的回合' : '人机回合');
-      banner(who, TEAM[st.turn].color, biggest === 'heavy' ? 900 : 650);
+      banner(who, TEAM[st.turn].color, biggest === 'heavy' ? 1000 : 800);
     }
   }
 
+  // ---- AI turn: think → (drive) → swing barrel → fire ----
   function duelAI() {
     const st = S.duel;
     if (st.over || S.anim || isHumanTurn() || S.result) return;
-    if (!S.aiAt) { S.aiAt = S.now + 1500; S.aiPlan = null; return; }
-    if (S.now < S.aiAt) return;
-    if (!S.aiPlan) {
-      S.aiPlan = aiAim(st, S.cfg.opp);
-      S.aiPlan.from = { ...st.players[st.turn].aim };
-      S.aiPlan.t0 = S.now;
-      S.aiAt = S.now + 750;
+    if (!S.ai) { S.ai = { phase: 'think', at: S.now + 1300 }; return; }
+    const ai = S.ai;
+    if (ai.phase === 'think') {
+      if (S.now < ai.at) return;
+      const d = aiPlanMove(st, S.cfg.opp);
+      if (Math.abs(d) > 0.5) { ai.phase = 'drive'; ai.left = Math.abs(d); ai.dir = Math.sign(d); }
+      else { ai.phase = 'aim0'; ai.at = S.now + 150; }
       return;
     }
-    const p = S.aiPlan;
-    p.done = true; S.aiPlan = null; S.aiAt = 0;
+    if (ai.phase === 'drive') {
+      const x0 = st.players[st.turn].x;
+      const ok = driveStep(ai.dir, S.dt, ai.left, true);
+      ai.left -= Math.abs(st.players[st.turn].x - x0);
+      if (!ok || ai.left <= 0.05) { ai.phase = 'aim0'; ai.at = S.now + 500; }
+      return;
+    }
+    if (ai.phase === 'aim0') {
+      if (S.now < ai.at) return;
+      ai.plan = aiAim(st, S.cfg.opp);
+      ai.from = { ...st.players[st.turn].aim }; ai.t0 = S.now; ai.phase = 'aim'; ai.at = S.now + 950;
+      return;
+    }
+    const k = Math.min(1, (S.now - ai.t0) / 650), e = k * k * (3 - 2 * k);
+    st.players[st.turn].aim = { theta: ai.from.theta + (ai.plan.theta - ai.from.theta) * e, u: ai.from.u + (ai.plan.u - ai.from.u) * e };
+    if (S.now < ai.at) return;
+    const p = ai.plan; S.ai = null;
     fireDuel(p.theta, p.u, p.weapon);
+  }
+
+  // ---- per-frame tank physics for display: settle/fall onto the ground, wheel/sway/recoil decay ----
+  function updateTanks() {
+    const st = S.duel;
+    st.players.forEach((p, j) => {
+      const fx = S.tankFx[j];
+      const target = tankY(st, j);
+      if (fx.falling || fx.y - target > Math.max(0.35, 14 * S.dt)) {
+        fx.falling = true;
+        fx.vy += 34 * S.dt;
+        fx.y -= fx.vy * S.dt;
+        if (fx.y <= target) { fx.y = target; fx.falling = false; landTank(j); }
+      } else fx.y = target;
+      fx.slope += (tilt(st, j) - fx.slope) * Math.min(1, S.dt * 10);
+      fx.recoil = Math.max(0, fx.recoil - S.dt * 4);
+      fx.flash = Math.max(0, fx.flash - S.dt * 6);
+      fx.bob += (0 - fx.bob) * Math.min(1, S.dt * 12);
+      if (!fx.driveAt || S.now - fx.driveAt > 60) fx.speed = Math.max(0, fx.speed - S.dt * 6);
+      fx.sway += ((st.wind || 0) * 0.25 + Math.sin(S.now / 500 + j) * 0.08 - fx.sway) * Math.min(1, S.dt * 3);
+      fx.ghost = fx.ghost == null ? p.hp : Math.max(p.hp, fx.ghost - S.dt * 40);
+    });
+  }
+  function landTank(j) {
+    const fx = S.tankFx[j], [x, y] = tankBase(j);
+    if (fx.vy > 6) {
+      J.burst('small', x, y, { now: S.now, debris: THEME[S.duel.planet].debris, smokeColor: THEME[S.duel.planet].dust, colors: ['#bba98a'], shake: 1.2, mult: 1.5 });
+      A.play('thud');
+    }
+    if (fx.pendingFall > 0) { J.number(`坠落 -${fx.pendingFall}`, x, y - 52, C.red, false); fx.flash = 0.6; fx.pendingFall = 0; P.vibrate(false); }
+    fx.vy = 0;
+  }
+
+  // ---- camera director ----
+  function camTarget() {
+    const st = S.duel;
+    if (S.ko && S.now < S.ko.until) return { x: S.ko.x, y: S.ko.y - 25, z: 2 };
+    if (S.anim && S.anim.head) return { x: S.anim.head[0], y: S.anim.head[1], z: 1.5 };
+    if (S.focus && S.now < S.focus.until) return { x: S.focus.x, y: S.focus.y - 15, z: 1.6 };
+    const [tx, ty] = tankBase(st.turn);
+    if (S.driving && S.now - S.driving.at < 700) return { x: tx + S.driving.dir * 70, y: ty - 35, z: 1.45 };
+    if (!st.over && !isHumanTurn()) return { x: tx, y: ty - 45, z: 1.25 };
+    return { x: W / 2, y: H / 2, z: 1 };
+  }
+  function updateCam() {
+    const T = camTarget();
+    const kp = 1 - Math.exp(-S.dt * (S.anim ? 8 : 4.5)), kz = 1 - Math.exp(-S.dt * 3.5);
+    CAM.z += (T.z - CAM.z) * kz;
+    CAM.x += (T.x - CAM.x) * kp; CAM.y += (T.y - CAM.y) * kp;
+    const hw = W / (2 * CAM.z), hh = H / (2 * CAM.z);
+    CAM.x = Math.max(hw, Math.min(W - hw, CAM.x));
+    CAM.y = Math.min(H - hh, CAM.y);
   }
 
   function drawDuel() {
     const st = S.duel;
+    layoutDuel();
     duelAI();
-    // AI barrel swings smoothly towards its chosen angle (readable "thinking")
-    if (S.aiPlan && !S.aiPlan.done) {
-      const p = S.aiPlan, k = Math.min(1, (S.now - p.t0) / 600), e = k * k * (3 - 2 * k);
-      st.players[st.turn].aim = { theta: p.from.theta + (p.theta - p.from.theta) * e, u: p.from.u + (p.u - p.from.u) * e };
+    if (canAim()) {
+      const dir = (S.keys.right ? 1 : 0) - (S.keys.left ? 1 : 0);
+      if (dir) driveStep(dir, S.dt);
     }
-    ds = Math.min((W - SL - SR) / WL, H / HW);
-    dox = SL + (W - SL - SR - WL * ds) / 2;
+    updateTanks();
+    // shell position for the camera (game time, so hit-stop/slow-mo apply)
+    if (S.anim) {
+      const f = Math.min(1, (S.gt - S.anim.start) / S.anim.dur);
+      const mid = S.anim.plan.traces[Math.floor(S.anim.plan.traces.length / 2)];
+      const [hx, hy] = mid.points[Math.max(0, Math.floor(mid.points.length * f) - 1)];
+      S.anim.head = [sx(hx), sy(hy)]; S.anim.headW = [hx, hy];
+      if (!S.anim.whistled && f >= S.anim.apexF) {
+        S.anim.whistled = true;
+        const left = ((1 - f) * S.anim.dur) / 1000;
+        if (left > 0.45) A.play('whistle', left);
+      }
+    }
+    updateCam();
+    const driving = S.driving && S.now - S.driving.at < 90;
+    A.engine(driving ? 0.35 + 0.65 * S.tankFx[st.turn].speed : 0);
     const T = THEME[st.planet];
     const [shx, shy] = J.shake(S.now);
-    ctx.save(); ctx.translate(shx, shy);
-    drawSky(ctx, W, H, st.planet, S.sc, S.now, st.wind);
+    drawSky(ctx, W, H, st.planet, S.sc, S.now, st.wind, { ox: (CAM.x - W / 2) * CAM.z, oy: (CAM.y - H / 2) * CAM.z });
     drawWindStreaks(ctx, W, H, st.wind, S.now, st.planet === 'moon');
-    drawTerrain(ctx, st, sx, sy, H, st.planet, S.sc, ds);
-    // previous shots
+    ctx.save();
+    ctx.translate(shx + W / 2, shy + H / 2); ctx.scale(CAM.z, CAM.z); ctx.translate(-CAM.x, -CAM.y);
+    drawTerrain(ctx, st, sx, sy, st.planet, S.sc, ds);
+    drawSurface(ctx, st, sx, sy, st.planet, S.sc, ds, groundAt, S.now, st.wind);
+    const me = st.turn;
+    // previous shot of each tank, only while it is still standing where it fired from
     st.players.forEach((p, j) => {
-      if (!p.last) return;
-      ctx.save(); ctx.globalAlpha = 0.45; ctx.strokeStyle = TEAM[j].color; ctx.setLineDash([3, 5]); ctx.lineWidth = 1.5;
+      const fx = S.tankFx[j];
+      if (!p.last || fx.lastX == null || Math.abs(p.x - fx.lastX) > 0.05) return;
+      ctx.save(); ctx.globalAlpha = 0.45; ctx.strokeStyle = TEAM[j].color; ctx.setLineDash([3, 5]); ctx.lineWidth = 1.5 / CAM.z;
       ctx.beginPath(); p.last.points.forEach(([x, y], k) => (k ? ctx.lineTo(sx(x), sy(y)) : ctx.moveTo(sx(x), sy(y)))); ctx.stroke();
       ctx.restore();
     });
     // aim preview (assist)
-    const me = st.turn;
     const aim = st.players[me].aim;
-    if (!S.anim && !st.over && isHumanTurn() && PREVIEW[S.cfg.assist] > 0) {
+    if (canAim() && PREVIEW[S.cfg.assist] > 0) {
       const tr = trace(st, me, aim.theta, Math.min(aim.u, uMax(st, S.weapon)));
       const n = Math.max(2, Math.floor(tr.points.length * PREVIEW[S.cfg.assist]));
       ctx.fillStyle = st.planet === 'moon' ? 'rgba(255,255,255,0.85)' : 'rgba(40,40,40,0.7)';
       const step = Math.max(1, Math.floor(n / 14));
       for (let k = 0; k < n; k += step) {
         const [x, y] = tr.points[k];
-        ctx.globalAlpha = 1 - k / n * 0.7;
+        ctx.globalAlpha = 1 - (k / n) * 0.7;
         ctx.beginPath(); ctx.arc(sx(x), sy(y), 2.2, 0, Math.PI * 2); ctx.fill();
       }
       ctx.globalAlpha = 1;
     }
     // tanks
     st.players.forEach((p, j) => {
-      const [x, y] = tankScreen(st, j);
-      const fx = S.tankFx[j];
-      fx.recoil = Math.max(0, fx.recoil - S.dt * 4);
-      fx.flash = Math.max(0, fx.flash - S.dt * 6);
-      fx.bob += (0 - fx.bob) * Math.min(1, S.dt * 12);
+      const [x, y] = tankBase(j);
+      const fx = S.tankFx[j], k = tankK();
       const dead = p.hp <= 0;
-      drawTank(ctx, x, y, { color: TEAM[j].color, theta: p.aim.theta, recoil: fx.recoil, flash: fx.flash, dead, slope: tankSlope(st, j), bob: fx.bob });
+      drawTank(ctx, x, y, { color: TEAM[j].color, theta: p.aim.theta, recoil: fx.recoil, flash: fx.flash, dead, slope: fx.slope, bob: fx.bob, scale: k, wheel: fx.wheel, sway: fx.sway });
       if ((p.hp <= 40 || dead) && Math.random() < S.dt * (dead ? 14 : 5)) {
-        J.add({ kind: 'smoke', x: x + (Math.random() - 0.5) * 8, y: y - 16, vx: st.wind * 12, vy: -25 - Math.random() * 20, drag: 0.5, life: 1.4, size: 4 + Math.random() * 4, color: dead ? 'rgba(40,40,40,' : 'rgba(110,110,110,' });
-        if (dead && Math.random() < 0.5) J.add({ kind: 'spark', x, y: y - 12, vx: (Math.random() - 0.5) * 30, vy: -60 - Math.random() * 60, g: 40, drag: 1, life: 0.5, size: 2, color: '#ff8a3d' });
+        J.add({ kind: 'smoke', x: x + (Math.random() - 0.5) * 8 * k, y: y - 16 * k, vx: st.wind * 12, vy: -25 - Math.random() * 20, drag: 0.5, life: 1.4, size: 4 + Math.random() * 4, color: dead ? 'rgba(40,40,40,' : 'rgba(110,110,110,' });
+        if (dead && Math.random() < 0.5) J.add({ kind: 'spark', x, y: y - 12 * k, vx: (Math.random() - 0.5) * 30, vy: -60 - Math.random() * 60, g: 40, drag: 1, life: 0.5, size: 2, color: '#ff8a3d' });
       }
-      if (j === me && !st.over && !S.anim) {
-        ctx.beginPath(); ctx.arc(x, y - 8, 24 + 2 * Math.sin(S.now / 150), 0, Math.PI * 2); ctx.strokeStyle = TEAM[j].color; ctx.lineWidth = 2; ctx.stroke();
+      if (j === me && canAim()) {
+        ctx.beginPath(); ctx.arc(x, y - 8 * k, 26 * k + 2 * Math.sin(S.now / 150), 0, Math.PI * 2); ctx.strokeStyle = TEAM[j].color; ctx.lineWidth = 2 / CAM.z; ctx.stroke();
       }
-      if (S.cfg.assist === 'novice' && j !== me && !st.over) {
+      if (S.cfg.assist === 'novice' && j !== me && !st.over && isHumanTurn() && !S.anim) {
         const dxm = Math.abs(p.x - st.players[me].x), dym = tankY(st, j) - tankY(st, me);
         const lab = `Δx ${dxm.toFixed(0)} m · Δy ${dym >= 0 ? '+' : ''}${dym.toFixed(0)} m`;
         ctx.font = 'bold 11px sans-serif';
         const lw = ctx.measureText(lab).width + 12;
-        rr(ctx, x - lw / 2, y - 48, lw, 18, 9, 'rgba(255,253,248,0.85)');
-        text(ctx, lab, x, y - 39, { size: 11, bold: true, color: C.ink, align: 'center' });
+        rr(ctx, x - lw / 2, y - 30 * k - 22, lw, 18, 9, 'rgba(255,253,248,0.88)');
+        text(ctx, lab, x, y - 30 * k - 13, { size: 11, bold: true, color: C.ink, align: 'center' });
       }
     });
-    // aim gizmo: angle arc + power arrow (green → red)
+    // aim gizmo: angle arc + power arrow (green → red) from the turret pivot
     if (canAim()) {
-      const [mx0, my0] = tankScreen(st, me);
-      const gx0 = mx0, gy0 = my0 - 13;
+      const [px0, py0] = tankBase(me);
+      const gx0 = px0, gyy = py0 - 13 * tankK();
       const a = (aim.theta * Math.PI) / 180;
       const pw = aim.u / uMax(st, S.weapon);
       const len = pw * Math.min(W, H) * 0.55;
       ctx.save();
       ctx.strokeStyle = st.planet === 'moon' ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.35)'; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(gx0, gy0, 34, a <= Math.PI / 2 ? -a : Math.PI, a <= Math.PI / 2 ? 0 : -a + 0, false); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(gx0 - 40, gy0); ctx.lineTo(gx0 + 40, gy0); ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(gx0, gyy, 34, a <= Math.PI / 2 ? -a : Math.PI, a <= Math.PI / 2 ? 0 : -a, false); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(gx0 - 40, gyy); ctx.lineTo(gx0 + 40, gyy); ctx.setLineDash([2, 3]); ctx.stroke(); ctx.setLineDash([]);
       const col = `hsl(${Math.round(120 - 120 * pw)},75%,45%)`;
       ctx.strokeStyle = col; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
-      const ex = gx0 + Math.cos(a) * len, ey = gy0 - Math.sin(a) * len;
+      const ex = gx0 + Math.cos(a) * len, ey = gyy - Math.sin(a) * len;
       ctx.globalAlpha = 0.85;
-      ctx.beginPath(); ctx.moveTo(gx0 + Math.cos(a) * 22, gy0 - Math.sin(a) * 22); ctx.lineTo(ex, ey); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(gx0 + Math.cos(a) * 24, gyy - Math.sin(a) * 24); ctx.lineTo(ex, ey); ctx.stroke();
       ctx.fillStyle = col; ctx.beginPath();
       ctx.moveTo(ex + Math.cos(a) * 8, ey - Math.sin(a) * 8);
       ctx.lineTo(ex + Math.cos(a + 2.5) * 8, ey - Math.sin(a + 2.5) * 8);
@@ -1755,7 +2202,7 @@ function createApp(P) {
         text(ctx, lab, ex, ey - 22, { size: 12, bold: true, color: C.white, align: 'center' });
       }
     }
-    // projectile animation (game time, so hit-stop/slow-mo apply)
+    // shells in flight: glowing trail + shell body pointing along its velocity
     if (S.anim && S.anim.kind === 'duel') {
       const f = Math.min(1, (S.gt - S.anim.start) / S.anim.dur);
       const heavy = S.anim.plan.weapon === 'heavy';
@@ -1763,22 +2210,23 @@ function createApp(P) {
         const n = Math.max(1, Math.floor(tr.points.length * f));
         const tail = Math.max(0, n - 40);
         ctx.lineCap = 'round';
-        for (let k = tail + 1; k < n; k++) { // fading glowing trail
+        for (let k = tail + 1; k < n; k++) {
           const q = (k - tail) / (n - tail);
           ctx.strokeStyle = `rgba(255,${Math.round(180 + 60 * q)},120,${0.55 * q})`;
           ctx.lineWidth = 1 + 4 * q;
           ctx.beginPath(); ctx.moveTo(sx(tr.points[k - 1][0]), sy(tr.points[k - 1][1])); ctx.lineTo(sx(tr.points[k][0]), sy(tr.points[k][1])); ctx.stroke();
         }
         const [x, y] = tr.points[n - 1];
-        const px = sx(x), py = sy(y);
-        if (py < 0) {
-          rr(ctx, px - 22, 46, 44, 18, 9, 'rgba(192,57,43,0.9)');
-          text(ctx, `▲ ${(y - HW).toFixed(0)}m`, px, 55, { size: 10, bold: true, color: C.white, align: 'center' });
-        }
+        const [x1, y1] = tr.points[Math.max(0, n - 2)];
+        const px = sx(x), py = sy(y), ang = Math.atan2(sy(y) - sy(y1), sx(x) - sx(x1));
         const glow = ctx.createRadialGradient(px, py, 0, px, py, heavy ? 14 : 10);
         glow.addColorStop(0, 'rgba(255,240,190,0.9)'); glow.addColorStop(1, 'rgba(255,170,60,0)');
         ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(px, py, heavy ? 14 : 10, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#2b2b2b'; ctx.beginPath(); ctx.arc(px, py, heavy ? 5 : 3.5, 0, Math.PI * 2); ctx.fill();
+        ctx.save(); ctx.translate(px, py); ctx.rotate(ang);
+        const sl = heavy ? 7 : 5, sw = heavy ? 3.4 : 2.5;
+        ctx.fillStyle = '#3a3a3a'; ctx.beginPath(); ctx.ellipse(0, 0, sl, sw, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#c9a227'; ctx.beginPath(); ctx.ellipse(sl * 0.55, 0, sl * 0.45, sw * 0.8, 0, -Math.PI / 2, Math.PI / 2); ctx.fill();
+        ctx.restore();
         if (Math.random() < S.dt * 30) J.add({ kind: 'smoke', x: px, y: py, vx: st.wind * 10, vy: -8, drag: 1, life: 0.7, size: 2.5, color: T.smoke });
       }
       if (f >= 1) finishDuelAnim();
@@ -1786,18 +2234,65 @@ function createApp(P) {
     J.drawWorld(ctx);
     J.drawNums(ctx);
     ctx.restore();
+    drawEdgeMarkers();
     drawDuelHud();
+  }
+
+  // arrows at the screen edge for tanks the camera can't see
+  function drawEdgeMarkers() {
+    const st = S.duel;
+    if (CAM.z < 1.05) return;
+    st.players.forEach((p, j) => {
+      if (p.hp <= 0) return;
+      const [bx, by] = tankBase(j);
+      const [px, py] = toScreen(bx, by - 8);
+      const top = 64, bottom = H - SB - BOT - 10;
+      if (px >= 0 && px <= W && py >= top && py <= bottom) return;
+      const cx = Math.max(SL + 22, Math.min(W - SR - 22, px)), cy = Math.max(top + 12, Math.min(bottom - 6, py));
+      const a = Math.atan2(py - cy, px - cx);
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(a);
+      ctx.fillStyle = TEAM[j].color; ctx.beginPath(); ctx.moveTo(12, 0); ctx.lineTo(-6, -8); ctx.lineTo(-6, 8); ctx.closePath(); ctx.fill();
+      ctx.restore();
+      const d = Math.abs(p.x - st.players[st.turn].x);
+      if (j !== st.turn) text(ctx, `${d.toFixed(0)} m`, cx - Math.cos(a) * 22, cy - Math.sin(a) * 16, { size: 11, bold: true, color: TEAM[j].color, align: 'center' });
+    });
+  }
+
+  function drawMiniMap(cx, y, w, h) {
+    const st = S.duel;
+    rr(ctx, cx - w / 2, y, w, h, 6, 'rgba(255,253,248,0.82)', 'rgba(0,0,0,0.25)', 1);
+    const mx = (x) => cx - w / 2 + 3 + (x / WL) * (w - 6);
+    const my = (v) => y + h - 3 - (v / 80) * (h - 6);
+    ctx.save(); ctx.beginPath(); ctx.rect(cx - w / 2 + 1, y + 1, w - 2, h - 2); ctx.clip();
+    ctx.fillStyle = THEME[st.planet].ground[1];
+    ctx.beginPath(); ctx.moveTo(mx(0), y + h);
+    for (let i = 0; i < st.terrain.length; i += 6) ctx.lineTo(mx(i * 0.5), my(st.terrain[i]));
+    ctx.lineTo(mx(WL), my(st.terrain[st.terrain.length - 1])); ctx.lineTo(mx(WL), y + h); ctx.closePath(); ctx.fill();
+    if (CAM.z > 1.02 || CAM.y < H / 2 - 2) {
+      const [vx0, vy0] = toBase(0, 0), [vx1, vy1] = toBase(W, H - SB - BOT);
+      const wx0 = (vx0 - dox) / ds, wx1 = (vx1 - dox) / ds, wy0 = (gy0 - vy0) / ds, wy1 = (gy0 - vy1) / ds;
+      ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 1;
+      ctx.strokeRect(mx(wx0), my(wy0), mx(wx1) - mx(wx0), my(wy1) - my(wy0));
+    }
+    st.players.forEach((p, j) => {
+      ctx.fillStyle = p.hp > 0 ? TEAM[j].color : '#777';
+      ctx.beginPath(); ctx.arc(mx(p.x), my(S.tankFx[j].y + 2), 3, 0, Math.PI * 2); ctx.fill();
+    });
+    if (S.anim && S.anim.headW) {
+      ctx.fillStyle = '#fff'; ctx.strokeStyle = '#2b2b2b'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(mx(S.anim.headW[0]), Math.max(y + 3, my(S.anim.headW[1])), 2.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function drawDuelHud() {
     const st = S.duel;
     const light = st.planet === 'moon';
-    // HP bars (animated drain: a lighter "ghost" bar lags behind)
+    // HP cards (animated drain: a lighter "ghost" bar lags behind)
     const hpW = 150;
     [0, 1].forEach(j => {
       const p = st.players[j];
       const fx = S.tankFx[j];
-      fx.ghost = fx.ghost == null ? p.hp : Math.max(p.hp, fx.ghost - S.dt * 40);
       const x = j === 0 ? SL + 8 : CAP.x - hpW - 16;
       const active = st.turn === j && !st.over;
       rr(ctx, x, 8, hpW, 36, 9, 'rgba(255,253,248,0.93)', TEAM[j].color, active ? 2.5 : 1);
@@ -1808,11 +2303,13 @@ function createApp(P) {
       rr(ctx, x + 8, 29, (hpW - 16) * fx.ghost / 100, 8, 4, '#f0b8a8');
       if (p.hp > 0) rr(ctx, x + 8, 29, (hpW - 16) * p.hp / 100, 8, 4, p.hp <= 40 && Math.floor(S.now / 300) % 2 ? '#e0533f' : TEAM[j].color);
     });
-    // planet + wind gauge
+    btn(SL + 8, 50, 46, 24, '退出', () => { S.scene = 'title'; J.clear(); S.hold = null; }, { fill: 'rgba(43,43,43,0.7)', size: 11 });
+    muteBtn(SL + 58, 48, true);
+    // planet + wind gauge, then the mini-map
     const P2 = PLANETS[st.planet];
     const cx = (SL + 8 + hpW + CAP.x - hpW - 16) / 2;
-    text(ctx, `${P2.emoji} g = ${P2.g} m s⁻²`, cx - 6, 17, { size: 12, bold: true, align: 'right', color: light ? C.white : C.ink });
-    const wx0 = cx + 6, wy0 = 17;
+    text(ctx, `${P2.emoji} g = ${P2.g} m s⁻²`, cx - 6, 14, { size: 12, bold: true, align: 'right', color: light ? C.white : C.ink });
+    const wx0 = cx + 6, wy0 = 14;
     if (st.wind === 0) text(ctx, '无风', wx0, wy0, { size: 12, bold: true, color: light ? C.white : C.ink });
     else {
       const dir = Math.sign(st.wind), m = Math.abs(st.wind);
@@ -1823,37 +2320,73 @@ function createApp(P) {
       ctx.beginPath(); ctx.moveTo(bx + dir * 5, wy0); ctx.lineTo(bx - dir * 2, wy0 - 5); ctx.lineTo(bx - dir * 2, wy0 + 5); ctx.fill();
       text(ctx, `风 ${m.toFixed(1)} m s⁻²`, wx0 + len + 14, wy0, { size: 12, bold: true, color: light ? C.white : C.ink });
     }
-    const turnTxt = st.over ? '对局结束' : (isHumanTurn() ? `${S.cfg.opp === 'pvp' ? TEAM[st.turn].name : '你'}的回合` : '人机瞄准中…');
-    text(ctx, turnTxt, cx, 36, { size: 12, color: light ? '#ddd' : C.soft, align: 'center' });
-    // exit + mute
-    btn(SL + 8, H - SB - 40, 54, 30, '退出', () => { S.scene = 'title'; J.clear(); }, { fill: 'rgba(43,43,43,0.7)', size: 12 });
-    muteBtn(SL + 68, H - SB - 40, true);
-    if (st.over || !isHumanTurn() || S.anim) return;
-    // control panel
-    const aim = st.players[st.turn].aim;
-    const um = uMax(st, S.weapon);
+    const mmW = Math.min(200, CAP.x - hpW - 16 - (SL + 8 + hpW) - 24);
+    drawMiniMap(cx, 25, mmW, 28);
+    drawDuelBar();
+  }
+
+  // bottom control bar: move (◀ ▶ + fuel) · angle / speed · weapons · fire
+  function drawDuelBar() {
+    const st = S.duel, me = st.turn, p = st.players[me];
+    const by = H - SB - BOT;
+    ctx.fillStyle = '#fbf8f0'; ctx.fillRect(0, by, W, BOT + SB);
+    ctx.fillStyle = TEAM[me].color; ctx.fillRect(0, by, W, 2.5);
+    if (!canAim()) {
+      let msg = '';
+      if (st.over) msg = '对局结束';
+      else if (S.anim) msg = '炮弹飞行中…';
+      else if (S.ai) msg = { think: '人机思考中…', drive: '人机移动中…', aim0: '人机瞄准中…', aim: '人机瞄准中…' }[S.ai.phase];
+      else msg = '…';
+      text(ctx, msg, W / 2, by + BOT / 2 + 1, { size: 14, bold: true, color: C.soft, align: 'center' });
+      return;
+    }
+    const aim = p.aim, um = uMax(st, S.weapon);
     if (aim.u > um) aim.u = Math.round(um * 10) / 10;
-    const pw = 470, ph = 74, px = (W - pw) / 2, py = 50;
-    rr(ctx, px, py + 3, pw, ph, 12, 'rgba(0,0,0,0.12)');
-    rr(ctx, px, py, pw, ph, 12, 'rgba(255,253,248,0.95)', '#bdb4a2', 1);
+    // move cluster
+    const mxL = SL + 8;
+    btn(mxL, by + 7, 48, 40, '◀', null, { fill: C.ink, size: 18, hold: moveHold(-1), sfx: 'key' });
+    btn(mxL + 52, by + 7, 48, 40, '▶', null, { fill: C.ink, size: 18, hold: moveHold(1), sfx: 'key' });
+    const fuel = p.fuel / FUEL;
+    rr(ctx, mxL, by + 52, 100, 8, 4, '#e6dfd0');
+    if (fuel > 0) rr(ctx, mxL, by + 52, 100 * fuel, 8, 4, fuel < 0.25 ? '#e0533f' : '#d9a21b');
+    text(ctx, '油', mxL + 104, by + 56, { size: 10, bold: true, color: C.soft });
+    // aim panel
+    const fireW = 108, fireX = W - SR - fireW - 4;
+    const ax = mxL + 122, ar = fireX - 10;
     const th = (aim.theta * Math.PI) / 180;
-    text(ctx, `θ = ${aim.theta.toFixed(1)}°`, px + 12, py + 17, { size: 14, bold: true });
-    btn(px + 92, py + 5, 28, 24, '−', () => nudge(-0.5, 0), { fill: C.soft, size: 15, sfx: 'key' });
-    btn(px + 124, py + 5, 28, 24, '+', () => nudge(0.5, 0), { fill: C.soft, size: 15, sfx: 'key' });
-    text(ctx, `u = ${aim.u.toFixed(1)} m/s`, px + 12, py + 47, { size: 14, bold: true });
-    btn(px + 118, py + 37, 28, 24, '−', () => nudge(0, -0.5), { fill: C.soft, size: 15, sfx: 'key' });
-    btn(px + 150, py + 37, 28, 24, '+', () => nudge(0, 0.5), { fill: C.soft, size: 15, sfx: 'key' });
-    text(ctx, `uₓ = ${(aim.u * Math.cos(th)).toFixed(1)}`, px + 190, py + 17, { size: 12, color: C.soft });
-    text(ctx, `uᵧ = ${(aim.u * Math.sin(th)).toFixed(1)}`, px + 190, py + 35, { size: 12, color: C.soft });
-    text(ctx, `最大 ${um.toFixed(0)}`, px + 190, py + 53, { size: 11, color: C.faint });
-    const p = st.players[st.turn];
+    text(ctx, `θ ${aim.theta.toFixed(1)}°`, ax, by + 18, { size: 14, bold: true });
+    btn(ax + 74, by + 6, 28, 24, '−', null, { fill: C.soft, size: 15, hold: repeater(() => nudge(-0.5, 0)), sfx: 'key' });
+    btn(ax + 106, by + 6, 28, 24, '+', null, { fill: C.soft, size: 15, hold: repeater(() => nudge(0.5, 0)), sfx: 'key' });
+    const chipW = 54, chips = 3;
+    if (ax + 142 + 108 < ar - chips * (chipW + 4)) text(ctx, `uₓ ${(aim.u * Math.cos(th)).toFixed(1)} · uᵧ ${(aim.u * Math.sin(th)).toFixed(1)}`, ax + 142, by + 18, { size: 11, color: C.soft });
     ['std', 'heavy', 'triple'].forEach((k, i) => {
       const w = WEAPONS[k];
       const left = k === 'std' ? '∞' : p.ammo[k];
       const sel = S.weapon === k;
-      btn(px + 262 + i * 66, py + 6, 62, 28, `${w.name} ${left}`, () => { S.weapon = k; }, { fill: sel ? C.ink : C.white, color: sel ? C.white : C.ink, stroke: '#bdb4a2', size: 11, disabled: k !== 'std' && p.ammo[k] <= 0, sfx: 'key' });
+      btn(ar - (chips - i) * (chipW + 4) + 4, by + 6, chipW, 24, `${w.name.slice(0, 2)} ${left}`, () => { S.weapon = k; }, { fill: sel ? C.ink : C.white, color: sel ? C.white : C.ink, stroke: '#bdb4a2', size: 11, disabled: k !== 'std' && p.ammo[k] <= 0, sfx: 'key' });
     });
-    btn(px + 262, py + 40, 194, 28, '🔥 开火', () => fireDuel(aim.theta, aim.u, S.weapon), { fill: C.red, size: 14, sfx: 'tick' });
+    // speed slider with the previous shot's speed marked
+    text(ctx, `u ${aim.u.toFixed(1)}`, ax, by + 48, { size: 14, bold: true });
+    btn(ax + 74, by + 36, 28, 24, '−', null, { fill: C.soft, size: 15, hold: repeater(() => nudge(0, -0.5)), sfx: 'key' });
+    const tx0 = ax + 110, tx1 = ar - 34, ty = by + 48;
+    btn(ar - 28, by + 36, 28, 24, '+', null, { fill: C.soft, size: 15, hold: repeater(() => nudge(0, 0.5)), sfx: 'key' });
+    const fr = Math.max(0, Math.min(1, aim.u / um));
+    rr(ctx, tx0, ty - 4, tx1 - tx0, 8, 4, '#e6dfd0');
+    const grd = ctx.createLinearGradient(tx0, 0, tx1, 0);
+    grd.addColorStop(0, '#3aa655'); grd.addColorStop(0.6, '#e2b23a'); grd.addColorStop(1, '#d9483b');
+    if (fr > 0) rr(ctx, tx0, ty - 4, (tx1 - tx0) * fr, 8, 4, grd);
+    if (p.last) {
+      const lx = tx0 + (tx1 - tx0) * Math.min(1, p.last.u / um);
+      ctx.fillStyle = TEAM[me].color; ctx.beginPath(); ctx.moveTo(lx, ty - 6); ctx.lineTo(lx - 4, ty - 12); ctx.lineTo(lx + 4, ty - 12); ctx.fill();
+      text(ctx, '上次', lx, ty + 12, { size: 9, color: TEAM[me].color, align: 'center' });
+    }
+    ctx.fillStyle = C.white; ctx.strokeStyle = C.ink; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(tx0 + (tx1 - tx0) * fr, ty, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    text(ctx, `最大 ${um.toFixed(0)}`, tx1, ty + 12, { size: 9, color: C.faint, align: 'right' });
+    hit(tx0 - 6, by + 34, tx1 - tx0 + 12, 28, null, null, {
+      drag: (x) => { const f2 = Math.max(0, Math.min(1, (x - tx0) / (tx1 - tx0))); st.players[st.turn].aim.u = Math.round(f2 * um * 10) / 10; },
+    });
+    btn(fireX, by + 7, fireW, BOT - 14, '🔥 开火', () => fireDuel(aim.theta, aim.u, S.weapon), { fill: C.red, size: 16, sfx: 'tick' });
   }
 
   // ================= GRAPH =================
@@ -2174,7 +2707,7 @@ function createApp(P) {
     const lines = wrap(ctx, S.toast.text, Math.min(520, W - 120), 13);
     const w = Math.min(540, W - 100), h = lines.length * 19 + 14;
     const x = S.scene === 'graph' ? SL + (W - SL - SR - PANEL_W - w) / 2 : (W - w) / 2;
-    const y = S.scene === 'duel' ? 130 : 54;
+    const y = S.scene === 'duel' ? 62 : 54;
     ctx.save(); ctx.globalAlpha = age > S.toast.ms - 400 ? (S.toast.ms - age) / 400 : Math.min(1, age / 120);
     rr(ctx, x, y, w, h, 10, 'rgba(43,43,43,0.85)');
     lines.forEach((ln, i) => text(ctx, ln, x + w / 2, y + 16 + i * 19, { size: 13, color: C.white, align: 'center' }));
@@ -2192,6 +2725,8 @@ function createApp(P) {
     S.dt = Math.min(0.05, real);
     S.gt += J.gameDt(now, real) * 1000;
     J.update(S.dt, J.gameDt(now, S.dt));
+    if (S.hold) S.hold.fn(S.dt, false, S.hold);
+    if (S.scene !== 'duel') A.engine(0);
     S.hits = [];
     paperBg(ctx, W, H);
     const overlay = (S.result && S.now - S.result.at >= 1100) || S.helpOpen;

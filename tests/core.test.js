@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { compile } from '../src/core/expr.js';
-import { newDuel, trace, planShot, applyShot, aiAim, groundAt, uMax, L } from '../src/core/artillery.js';
+import { newDuel, trace, planShot, applyShot, aiAim, groundAt, uMax, L, MUZZLE, FUEL, FUEL_PER_M, planDrive, drive, aiPlanMove, tankY, TANK_R, FALL_SAFE, FALL_DMG } from '../src/core/artillery.js';
 import { newGraphGame, simulate, applyGraphShot, aiChoose, activeIndex, relative, solidAt } from '../src/core/graph.js';
 
 const close = (a, b, tol) => assert.ok(Math.abs(a - b) <= tol, `${a} vs ${b}`);
@@ -34,7 +34,7 @@ test('artillery: flat ground, no wind → range matches u²sin2θ/g', () => {
     const tr = trace(st, 0, theta, u);
     const th = (theta * Math.PI) / 180;
     // launch is MUZZLE above ground, landing at ground: solve exactly
-    const g = st.g, h = 1.6, uy = u * Math.sin(th), ux = u * Math.cos(th);
+    const g = st.g, h = MUZZLE, uy = u * Math.sin(th), ux = u * Math.cos(th);
     const t = (uy + Math.sqrt(uy * uy + 2 * g * h)) / g;
     close(tr.end.x - 20, ux * t, 0.4);
     close(tr.t, t, 0.02);
@@ -90,6 +90,82 @@ test('artillery: hard AI usually hits, easy AI misses more; games finish', () =>
   }
   assert.ok(uMax(newDuel({ seed: 1, planet: 'moon' })) < uMax(newDuel({ seed: 1, planet: 'earth' })));
   assert.equal(L, 200);
+});
+
+test('movement: fuel budget, uphill costs more, walls, tanks and edges block', () => {
+  const st = newDuel({ seed: 5, planet: 'earth' });
+  st.terrain = st.terrain.map(() => 10);
+  st.players[0].x = 50; st.players[1].x = 150;
+  // flat: a full tank of fuel drives FUEL / FUEL_PER_M metres, then stops on 'fuel'
+  const r = planDrive(st, 0, 100);
+  close(r.moved, FUEL / FUEL_PER_M, 0.11);
+  assert.equal(r.blocked, 'fuel');
+  // a 30° ramp: less distance than on the flat; driving back down costs less than climbing
+  st.terrain = st.terrain.map((h, i) => 10 + Math.max(0, i * 0.5 - 50) * Math.tan(Math.PI / 6));
+  const up = planDrive(st, 0, 30);
+  assert.ok(up.moved < FUEL / FUEL_PER_M - 3, 'climbing should cost more fuel');
+  // a vertical wall blocks
+  st.terrain = st.terrain.map((h, i) => (i * 0.5 >= 55 ? 30 : 10));
+  const wall = planDrive(st, 0, 20);
+  assert.equal(wall.blocked, 'steep');
+  assert.ok(wall.x < 55);
+  // tanks can't drive through each other or off the map
+  st.terrain = st.terrain.map(() => 10);
+  st.players[1].x = 60;
+  const bump = planDrive(st, 0, 20);
+  assert.equal(bump.blocked, 'tank');
+  assert.ok(st.players[1].x - bump.x >= 2 * TANK_R);
+  st.players[0].x = 6;
+  assert.equal(planDrive(st, 0, -10).blocked, 'edge');
+  // drive() applies the plan; fuel resets for the next player's turn
+  st.players[0].x = 30;
+  drive(st, 0, 10);
+  assert.ok(st.players[0].fuel < FUEL);
+  st.wind = 0;
+  applyShot(st, planShot(st, 80, 5, 'std'));
+  assert.equal(st.turn, 1);
+  assert.equal(st.players[1].fuel, FUEL);
+});
+
+test('falling: digging out the ground under a tank drops it and long drops hurt', () => {
+  const st = newDuel({ seed: 6, planet: 'earth' });
+  st.terrain = st.terrain.map(() => 30);
+  st.wind = 0;
+  st.players[0].x = 30; st.players[1].x = 170;
+  // drop a heavy shell straight down beside the enemy by searching for a shot that lands ~5 m short
+  let plan = null;
+  for (let u = 10; u < uMax(st, 'heavy') && !plan; u += 0.1) {
+    const p = planShot(st, 45, u, 'heavy');
+    const e = p.traces[0].end;
+    if (e && Math.abs(e.x - 166) < 0.3) plan = p;
+  }
+  assert.ok(plan, 'no plan found');
+  const h0 = tankY(st, 1);
+  const res = applyShot(st, plan);
+  const drop = h0 - tankY(st, 1);
+  close(res.drop[1], drop, 1e-9);
+  assert.ok(drop > FALL_SAFE, 'expected a real drop, got ' + drop);
+  assert.equal(res.fall[1], Math.round((drop - FALL_SAFE) * FALL_DMG));
+  assert.equal(st.players[1].hp, 100 - res.damage[1] - res.fall[1]);
+});
+
+test('AI repositioning: moves are reachable and AI-vs-AI games with movement finish', () => {
+  for (let s = 1; s <= 12; s++) {
+    const st = newDuel({ seed: 300 + s, planet: ['earth', 'mars', 'moon'][s % 3] });
+    let guard = 0;
+    while (!st.over && guard++ < 200) {
+      const level = ['easy', 'normal', 'hard'][guard % 3];
+      const d = aiPlanMove(st, level);
+      if (d) {
+        const plan = planDrive(st, st.turn, d);
+        assert.ok(plan.moved <= Math.abs(d) + 1e-9);
+        drive(st, st.turn, d);
+      }
+      const a = aiAim(st, level);
+      applyShot(st, planShot(st, a.theta, a.u, a.weapon));
+    }
+    assert.ok(st.over, 'duel with movement did not finish');
+  }
 });
 
 test('graph: soldiers placed outside obstacles; straight line follows y = f(x) − f(0)', () => {
