@@ -43,11 +43,20 @@ function setupPlatform() {
     } catch (e) { /* optional */ }
   } else {
     canvas = document.getElementById('game');
-    W = window.innerWidth; H = window.innerHeight; dpr = window.devicePixelRatio || 1;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    // The game is landscape-only. A phone held upright gets the canvas rotated 90° clockwise,
+    // so players just turn the phone sideways (works even with orientation lock on).
+    const rotated = vh > vw;
+    W = rotated ? vh : vw; H = rotated ? vw : vh; dpr = window.devicePixelRatio || 1;
     canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    if (rotated) {
+      canvas.style.position = 'absolute'; canvas.style.left = vw + 'px'; canvas.style.top = '0px';
+      canvas.style.transformOrigin = '0 0'; canvas.style.transform = 'rotate(90deg)';
+    }
     canvas.width = W * dpr; canvas.height = H * dpr;
     capsule = { x: W - 95, y: 8, w: 87, h: 32 }; // simulate the WeChat capsule so layouts avoid it
-    const pt = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    // map viewport coordinates back into game (landscape) coordinates
+    const pt = (e) => (rotated ? [e.clientY, vw - e.clientX] : (() => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; })());
     canvas.addEventListener('pointerdown', e => handlers.down && handlers.down(...pt(e)));
     canvas.addEventListener('pointermove', e => handlers.move && handlers.move(...pt(e)));
     canvas.addEventListener('pointerup', e => handlers.up && handlers.up(...pt(e)));
@@ -1333,6 +1342,7 @@ function createApp(P) {
   };
   P.handlers.move = (x, y) => { if (S.aiming) aimTo(x, y); };
   P.handlers.up = (x, y) => {
+    A.unlock(); // iOS Safari only unlocks audio on touchend
     S.press = null;
     if (S.aiming) { S.aiming = false; return; }
     const d = S.downHit; S.downHit = null;

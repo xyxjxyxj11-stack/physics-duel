@@ -99,6 +99,7 @@ export function createApp(P) {
   };
   P.handlers.move = (x, y) => { if (S.aiming) aimTo(x, y); };
   P.handlers.up = (x, y) => {
+    A.unlock(); // iOS Safari only unlocks audio on touchend
     S.press = null;
     if (S.aiming) { S.aiming = false; return; }
     const d = S.downHit; S.downHit = null;
