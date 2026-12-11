@@ -3,7 +3,7 @@
 
 export function setupPlatform() {
   const isWx = typeof wx !== 'undefined' && typeof wx.createCanvas === 'function';
-  const handlers = { down: null, move: null, up: null };
+  const handlers = { down: null, move: null, up: null, hide: null, show: null };
   let canvas, W, H, dpr;
   // safe insets: notch side in landscape, home indicator, and the WeChat capsule (top-right)
   const safe = { l: 0, r: 0, t: 0, b: 0 };
@@ -28,6 +28,7 @@ export function setupPlatform() {
     wx.onTouchStart(e => handlers.down && handlers.down(...pt(e)));
     wx.onTouchMove(e => handlers.move && handlers.move(...pt(e)));
     wx.onTouchEnd(e => handlers.up && handlers.up(...pt(e)));
+    try { wx.onHide(() => handlers.hide && handlers.hide()); wx.onShow(() => handlers.show && handlers.show()); } catch (e) { /* optional */ }
     try {
       wx.showShareMenu({ withShareTicket: true });
       wx.onShareAppMessage(() => ({ title: '来一局物理对决：抛体决斗 / 函数炮台！' }));
@@ -42,6 +43,10 @@ export function setupPlatform() {
     canvas.addEventListener('pointerdown', e => handlers.down && handlers.down(...pt(e)));
     canvas.addEventListener('pointermove', e => handlers.move && handlers.move(...pt(e)));
     canvas.addEventListener('pointerup', e => handlers.up && handlers.up(...pt(e)));
+    document.addEventListener('visibilitychange', () => {
+      const h = document.hidden ? handlers.hide : handlers.show;
+      if (h) h();
+    });
     // preview only: re-layout when the window is resized
     let rt = null;
     window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => window.location.reload(), 300); });
@@ -67,5 +72,11 @@ export function setupPlatform() {
     isWx, ctx, W, H, safe, capsule, storage, handlers,
     raf: (fn) => (typeof requestAnimationFrame !== 'undefined' ? requestAnimationFrame(fn) : setTimeout(fn, 16)),
     share(title) { if (isWx) wx.shareAppMessage({ title }); },
+    vibrate(heavy) {
+      try {
+        if (isWx) wx.vibrateShort({ type: heavy ? 'heavy' : 'light' });
+        else if (navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) navigator.vibrate(heavy ? 30 : 12);
+      } catch (e) { /* optional */ }
+    },
   };
 }
