@@ -1,0 +1,12 @@
+{
+  "description": "物理对决：抛体决斗 + 函数炮台 (MVP)",
+  "compileType": "game",
+  "appid": "touristappid",
+  "projectname": "physics-duel",
+  "setting": {
+    "es6": true,
+    "minified": true,
+    "urlCheck": true
+  },
+  "libVersion": "latest"
+}

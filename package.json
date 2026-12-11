@@ -1,0 +1,12 @@
+{
+  "name": "physics-duel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "抛体决斗 + 函数炮台：A-Level 物理/数学对战微信小游戏（MVP）",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "build": "node tools/build.mjs",
+    "dev": "python3 -m http.server 8792"
+  }
+}
